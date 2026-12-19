@@ -1,0 +1,11 @@
+# 本地运行数据与密钥
+data/*
+!data/.gitkeep
+logs/*
+!logs/.gitkeep
+.venv/
+__pycache__/
+*.pyc
+
+# 剧本包素材（受版权保护，禁止提交）
+packs/
