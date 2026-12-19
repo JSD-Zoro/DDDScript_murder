@@ -192,6 +192,87 @@ function readPackText(packId, rel) {
     } catch { return ''; }
 }
 
+function roleTaskList(role) {
+    const out = [];
+    const seen = new Set();
+    const tasks = role?.tasks || {};
+    for (const k of Object.keys(tasks)) {
+        for (const t of (tasks[k] || [])) {
+            const text = String(t || '').trim();
+            if (text && !seen.has(text)) { seen.add(text); out.push(text); }
+        }
+    }
+    return out;
+}
+function endingMatches(cond, result, state) {
+    if (!cond) return true;
+    const hasVote = !!(state.finalVote && Object.keys(state.finalVote.votes || {}).length);
+    if (cond.accusedEquals !== undefined && result?.accused !== cond.accusedEquals) return false;
+    if (cond.accusedIn && !cond.accusedIn.includes(result?.accused)) return false;
+    if (cond.accusedNotEquals !== undefined && result?.accused === cond.accusedNotEquals) return false;
+    if (cond.voteTie !== undefined && !!result?.tie !== !!cond.voteTie) return false;
+    if (cond.noVote !== undefined && hasVote === !!cond.noVote) return false;
+    return true;
+}
+function buildReport(room) {
+    const pack = packs.get(room.pack_id);
+    const state = room.state;
+    const result = state.result || null;
+    let ending = null;
+    for (const e of (pack.endings || [])) {
+        if (endingMatches(e.condition, result, state)) {
+            ending = { id: e.id || '', title: e.title || '游戏结束', text: e.text || '', image: e.image || null };
+            break;
+        }
+    }
+    if (!ending) ending = { id: 'default', title: '游戏结束', text: '本局游戏已结束，请查看真相与复盘资料。', image: null };
+    const scoring = pack.scoring || {};
+    const murderer = pack.ai?.murdererRoleId || pack.truth?.murdererRoleId || null;
+    const shareCounts = {};
+    try {
+        const rows = db.prepare("SELECT actor, data_json FROM events WHERE room_code = ? AND type = 'share_clue'").all(room.code);
+        for (const r of rows) {
+            try {
+                const d = JSON.parse(r.data_json || '{}');
+                if (r.actor && d.clueId) shareCounts[r.actor] = (shareCounts[r.actor] || 0) + 1;
+            } catch { /* ignore */ }
+        }
+    } catch { /* ignore */ }
+    const playersReport = state.players.filter(p => p.roleId).map(p => {
+        const role = pack._roles.get(p.roleId);
+        const tasks = roleTaskList(role);
+        const doneMap = state.taskDone?.[p.id] || {};
+        const tasksReport = tasks.map((text, idx) => ({ index: idx, text, done: !!doneMap[idx] }));
+        const doneCount = tasksReport.filter(t => t.done).length;
+        const finalVote = state.finalVote?.votes?.[p.id] || null;
+        const correctVote = !!(murderer && finalVote === murderer);
+        const specialValid = !!(state.special?.safe?.done && state.special.safe.steps?.some(x => x.roleId === p.roleId && x.valid));
+        const shared = shareCounts[p.id] || 0;
+        const reqAll = new Set();
+        for (const ids of Object.values(role?.requiredDocs || {})) for (const id of (ids || [])) reqAll.add(id);
+        const readSet = new Set(p.readDocs || []);
+        const docsRead = reqAll.size ? [...reqAll].filter(id => readSet.has(id)).length : readSet.size;
+        const breakdown = [];
+        let score = 0;
+        const add = (label, pts) => { if (pts) { breakdown.push({ label, points: pts }); score += pts; } };
+        if (scoring.correctVote != null) add('最终投票正确', correctVote ? (Number(scoring.correctVote) || 0) : 0);
+        if (scoring.validSpecialVote != null) add('暗投有效', specialValid ? (Number(scoring.validSpecialVote) || 0) : 0);
+        if (scoring.taskEach != null) add(`个人任务 ${doneCount}/${tasks.length}`, doneCount * (Number(scoring.taskEach) || 0));
+        if (scoring.shareClue != null) add(`公开线索 ${shared} 条`, shared * (Number(scoring.shareClue) || 0));
+        if (scoring.docRead != null) add(`必读文件已读 ${docsRead} 份`, docsRead * (Number(scoring.docRead) || 0));
+        const max = Number(scoring.max) || 100;
+        score = Math.max(0, Math.min(max, score));
+        return {
+            playerId: p.id, name: p.name, isAI: !!p.isAI, roleId: p.roleId,
+            roleName: role?.name || p.roleId, score, max, breakdown,
+            tasks: tasksReport, taskDone: doneCount,
+            finalVote, correctVote, validSpecialVote: specialValid,
+            sharedClues: shared, docsRead, clueCount: (p.clueIds || []).length,
+        };
+    });
+    return { ending, players: playersReport, generatedAt: now(), murdererRoleId: murderer };
+}
+
 function publicPackMeta(pack) {
     return {
         id: pack.id, title: pack.title, subtitle: pack.subtitle, description: pack.description,
@@ -385,6 +466,10 @@ function createRoomState(code, packId, hostName, opts = {}) {
         searchIndex: 0,
         phaseOrder: [],
         notes: {},
+        timer: null,
+        board: { timeline: [], relations: [], notes: [] },
+        taskDone: {},
+        hints: [],
         aiMeta: { llmCalls: 0, players: {} },
     };
 }
@@ -535,6 +620,12 @@ function applyPhase(room, newIndex, reason) {
 
     if (phase.apGrant) {
         for (const p of state.players) p.ap = (p.ap || 0) + phase.apGrant;
+    }
+    if (phase.durationSeconds) {
+        const ms = Math.max(0, Number(phase.durationSeconds) || 0) * 1000;
+        state.timer = { durationSeconds: Number(phase.durationSeconds) || 0, endsAt: now() + ms, remainingMs: ms, running: true, paused: false };
+    } else {
+        state.timer = null;
     }
     if (phase.isVote) {
         state.finalVote = { open: true, votes: {}, startedAt: now() };
@@ -1154,6 +1245,8 @@ function scheduleCurrentSafeStep(roomCode) {
             if (!r) return;
             const st = currentSafeStep(r);
             if (!st) return;
+            const ownerNow = r.state.players.find(pp => pp.roleId === st.roleId);
+            if (!ownerNow || !ownerNow.isAI) return;
             const p = packs.get(r.pack_id);
             const payload = buildAiSafePayload(p, st);
             try { submitSafeStep(roomCode, st.roleId, payload, true); } catch (e) { console.error('AI safe step', e); }
@@ -1441,6 +1534,21 @@ function sanitizeState(room, viewer, token) {
         }
     }
 
+    let timerView = null;
+    if (state.timer) {
+        const t = state.timer;
+        const remain = t.running ? Math.max(0, (t.endsAt || 0) - now()) : Math.max(0, t.remainingMs || 0);
+        timerView = {
+            running: !!t.running, paused: !!t.paused,
+            durationSeconds: t.durationSeconds || 0, endsAt: t.endsAt || null,
+            remainingMs: remain, expired: remain <= 0, serverNow: now(),
+        };
+    }
+    const myFlagged = Array.isArray(viewer.flaggedIds) ? [...viewer.flaggedIds] : [];
+    const myHints = (state.hints || []).filter(h => h.playerId === viewer.id);
+    const board = state.board || { timeline: [], relations: [], notes: [] };
+    const report = isFinished ? buildReport(room) : null;
+
     const players = state.players.map(p => ({
         id: p.id, name: p.name, roleId: p.roleId || null,
         roleName: p.roleId ? pack._roles.get(p.roleId)?.name : null,
@@ -1476,6 +1584,12 @@ function sanitizeState(room, viewer, token) {
         players,
         script,
         myNote: (state.notes && state.notes[viewer.id]) || '',
+        myFlagged,
+        myHints,
+        board,
+        timer: timerView,
+        serverNow: now(),
+        report,
         speaking,
         search: searchInfo,
         areas,
@@ -1516,6 +1630,7 @@ function sanitizeState(room, viewer, token) {
             })),
             allClues: pack.clues.map(c => ({ id: c.id, round: c.round, area: c.area, title: c.title })),
             finalVoteDetails: state.result?.details || null,
+            allHints: (state.hints || []).map(h => ({ ...h })),
             events: db.prepare('SELECT id,type,actor,data_json,ts FROM events WHERE room_code = ? ORDER BY id DESC LIMIT 300').all(room.code)
                 .reverse().map(e => ({ id: e.id, type: e.type, actor: e.actor, data: JSON.parse(e.data_json || '{}'), ts: e.ts })),
         } : undefined,
@@ -1536,6 +1651,214 @@ function handleAction(room, player, body) {
     const needLobby = () => { if (state.status !== 'lobby') throw new Error('游戏已经开始'); };
 
     switch (type) {
+        case 'hostSeatAI': {
+            needHost();
+            const target = findPlayerById(room, body.playerId);
+            if (!target) throw new Error('找不到该玩家');
+            if (target.isHost) throw new Error('房主不能转为 AI');
+            if (target.isAI) throw new Error('该玩家已是 AI');
+            const role = target.roleId ? pack._roles.get(target.roleId) : null;
+            target.isAI = true;
+            target.token = null;
+            target.name = `AI·${role?.name || '玩家'}`;
+            if (target.roleId) {
+                target.readDone = true;
+                const reqIds = role?.requiredDocs?.[phase.id] || [];
+                target.readDocs = Array.from(new Set([...(target.readDocs || []), ...reqIds]));
+            }
+            logEvent(room.code, 'host_seat_ai', player.id, { targetId: target.id, roleId: target.roleId });
+            saveRoom(room);
+            if (state.status === 'playing') {
+                try { scheduleAiSeats(room.code); } catch { /* ignore */ }
+                try { scheduleSearchTurnAi(room.code); } catch { /* ignore */ }
+                if (phase.isVote) { try { scheduleAiVotes(room.code); } catch { /* ignore */ } }
+                if (phase.allowSafe && state.special?.safe?.triggered && !state.special.safe.done) { try { scheduleCurrentSafeStep(room.code); } catch { /* ignore */ } }
+            }
+            return { ok: true };
+        }
+        case 'hostClaimRole': {
+            needHost();
+            const roleId = body.roleId;
+            const role = pack._roles.get(roleId);
+            if (!role) throw new Error('无效角色');
+            if (player.roleId) throw new Error('房主已有角色，无法再补位；请先放弃当前角色（大厅可选空角色）');
+            const seat = state.players.find(p => p.roleId === roleId && p.id !== player.id);
+            if (seat) {
+                if (!seat.isAI) throw new Error('该角色由真人玩家占用，无法补位');
+                player.roleId = seat.roleId;
+                player.ap = seat.ap || 0;
+                player.clueIds = [...(seat.clueIds || [])];
+                player.readDocs = [...(seat.readDocs || [])];
+                player.readDone = !!seat.readDone;
+                player.ready = !!seat.ready;
+                player.flaggedIds = [...(seat.flaggedIds || [])];
+                for (const info of Object.values(state.clueOwners || {})) {
+                    if (info.owner === seat.id) info.owner = player.id;
+                }
+                state.players = state.players.filter(p => p.id !== seat.id);
+                logEvent(room.code, 'host_claim_role', player.id, { roleId, replacedAI: seat.id });
+                saveRoom(room);
+                return { ok: true };
+            } else {
+                player.roleId = roleId;
+                player.readDone = state.status === 'lobby' ? false : true;
+                if (!Array.isArray(player.readDocs)) player.readDocs = [];
+                const reqIds = role?.requiredDocs?.[phase.id] || [];
+                player.readDocs = Array.from(new Set([...player.readDocs, ...reqIds]));
+                logEvent(room.code, 'host_claim_role', player.id, { roleId });
+                saveRoom(room);
+                return { ok: true };
+            }
+        }
+        case 'toggleFlag': {
+            if (state.status === 'lobby') throw new Error('游戏尚未开始');
+            const itemId = String(body.itemId || '');
+            let visible = false;
+            if (pack._clues?.has(itemId)) {
+                const info = state.clueOwners?.[itemId];
+                visible = !!(info && (info.owner === player.id || info.owner === 'public'));
+            } else if (pack._materials?.has(itemId)) {
+                if (player.isHost && !player.roleId) visible = true;
+                else {
+                    const role = player.roleId ? pack._roles.get(player.roleId) : null;
+                    const req = role?.requiredDocs || {};
+                    const ids = new Set();
+                    pack.phases.forEach((ph, idx) => { if (idx <= state.phaseIndex) for (const id of (req[ph.id] || [])) ids.add(id); });
+                    visible = ids.has(itemId);
+                }
+            }
+            if (!visible) throw new Error('当前不可标记该条目');
+            if (!Array.isArray(player.flaggedIds)) player.flaggedIds = [];
+            const i = player.flaggedIds.indexOf(itemId);
+            let flagged;
+            if (i >= 0) { player.flaggedIds.splice(i, 1); flagged = false; }
+            else { player.flaggedIds.push(itemId); flagged = true; }
+            logEvent(room.code, 'toggle_flag', player.id, { itemId, flagged });
+            saveRoom(room);
+            return { ok: true, flagged, silent: true };
+        }
+        case 'boardAdd': {
+            if (state.status === 'lobby') throw new Error('游戏尚未开始');
+            if (!state.board) state.board = { timeline: [], relations: [], notes: [] };
+            const kind = String(body.kind || '');
+            if (!['timeline', 'relations', 'notes'].includes(kind)) throw new Error('无效白板类型');
+            const data = body.data || {};
+            const item = { id: newId(), authorId: player.id, authorName: player.name, createdAt: now() };
+            if (kind === 'timeline') {
+                const time = String(data.time || '').trim().slice(0, 40);
+                const title = String(data.title || '').trim().slice(0, 120);
+                const text = String(data.text || '').trim().slice(0, 1000);
+                if (!time && !title && !text) throw new Error('时间线内容不能为空');
+                Object.assign(item, { time, title, text });
+            } else if (kind === 'relations') {
+                const fromRole = String(data.fromRole || '');
+                const toRole = String(data.toRole || '');
+                const label = String(data.label || '').trim().slice(0, 120);
+                if (!pack._roles.has(fromRole) || !pack._roles.has(toRole)) throw new Error('无效角色');
+                if (fromRole === toRole) throw new Error('关系两端不能是同一角色');
+                if (!label) throw new Error('请填写关系说明');
+                Object.assign(item, { fromRole, toRole, label });
+            } else {
+                const text = String(data.text || '').trim().slice(0, 1500);
+                if (!text) throw new Error('便签内容不能为空');
+                const refId = String(data.refId || '').trim().slice(0, 80) || null;
+                Object.assign(item, { text, refId });
+            }
+            state.board[kind].push(item);
+            logEvent(room.code, 'board_add', player.id, { kind, id: item.id });
+            saveRoom(room);
+            return { ok: true, item };
+        }
+        case 'boardDelete': {
+            if (state.status === 'lobby') throw new Error('游戏尚未开始');
+            if (!state.board) state.board = { timeline: [], relations: [], notes: [] };
+            const kind = String(body.kind || '');
+            if (!['timeline', 'relations', 'notes'].includes(kind)) throw new Error('无效白板类型');
+            const list = state.board[kind] || [];
+            const idx = list.findIndex(x => x.id === body.id);
+            if (idx < 0) throw new Error('条目不存在');
+            if (list[idx].authorId !== player.id && !player.isHost) throw new Error('只能删除自己创建或房主删除');
+            list.splice(idx, 1);
+            logEvent(room.code, 'board_delete', player.id, { kind, id: body.id });
+            saveRoom(room);
+            return { ok: true };
+        }
+        case 'setTaskDone': {
+            if (state.status !== 'finished') throw new Error('游戏结束后才能在复盘中判定任务');
+            let target = player;
+            if (body.playerId && body.playerId !== player.id) {
+                if (!player.isHost) throw new Error('只有房主可以修改其他玩家的任务判定');
+                target = findPlayerById(room, body.playerId);
+            }
+            if (!target || !target.roleId) throw new Error('目标玩家没有角色');
+            const role = pack._roles.get(target.roleId);
+            const tasks = roleTaskList(role);
+            const idx = Number(body.taskIndex);
+            if (!Number.isInteger(idx) || idx < 0 || idx >= tasks.length) throw new Error('无效任务序号');
+            if (!state.taskDone) state.taskDone = {};
+            if (!state.taskDone[target.id]) state.taskDone[target.id] = {};
+            state.taskDone[target.id][idx] = !!body.done;
+            logEvent(room.code, 'task_done', player.id, { targetId: target.id, index: idx, done: !!body.done });
+            saveRoom(room);
+            return { ok: true };
+        }
+        case 'timerSet': {
+            needHost();
+            if (state.status !== 'playing') throw new Error('当前不能设置计时器');
+            const sec = Math.max(0, Number(body.seconds) || 0);
+            if (sec <= 0) { state.timer = null; }
+            else state.timer = { durationSeconds: sec, endsAt: now() + sec * 1000, remainingMs: sec * 1000, running: true, paused: false };
+            logEvent(room.code, 'timer_set', player.id, { seconds: sec });
+            saveRoom(room);
+            return { ok: true };
+        }
+        case 'timerPause': {
+            needHost();
+            if (!state.timer) throw new Error('当前没有计时器');
+            if (state.timer.running) {
+                state.timer.remainingMs = Math.max(0, (state.timer.endsAt || 0) - now());
+                state.timer.endsAt = null;
+                state.timer.running = false;
+                state.timer.paused = true;
+                logEvent(room.code, 'timer_pause', player.id, {});
+                saveRoom(room);
+            }
+            return { ok: true };
+        }
+        case 'timerResume': {
+            needHost();
+            if (!state.timer) throw new Error('当前没有计时器');
+            if (!state.timer.running) {
+                state.timer.endsAt = now() + Math.max(0, state.timer.remainingMs || 0);
+                state.timer.running = true;
+                state.timer.paused = false;
+                logEvent(room.code, 'timer_resume', player.id, {});
+                saveRoom(room);
+            }
+            return { ok: true };
+        }
+        case 'timerExtend': {
+            needHost();
+            if (!state.timer) throw new Error('当前没有计时器');
+            const sec = Math.max(1, Number(body.seconds) || 0);
+            if (state.timer.running) {
+                state.timer.endsAt = (state.timer.endsAt || now()) + sec * 1000;
+                state.timer.remainingMs = Math.max(0, state.timer.endsAt - now());
+            } else {
+                state.timer.remainingMs = Math.max(0, (state.timer.remainingMs || 0) + sec * 1000);
+            }
+            state.timer.durationSeconds = (state.timer.durationSeconds || 0) + sec;
+            logEvent(room.code, 'timer_extend', player.id, { seconds: sec });
+            saveRoom(room);
+            return { ok: true };
+        }
+        case 'timerClear': {
+            needHost();
+            state.timer = null;
+            logEvent(room.code, 'timer_clear', player.id, {});
+            saveRoom(room);
+            return { ok: true };
+        }
         case 'selectRole': {
             needLobby();
             const roleId = body.roleId || null;
@@ -1597,7 +1920,11 @@ function handleAction(room, player, body) {
             state.searchIndex = 0;
             state.phaseOrder = [];
             state.notes = {};
-            for (const p of state.players) p.readDocs = [];
+            state.timer = null;
+            state.board = { timeline: [], relations: [], notes: [] };
+            state.taskDone = {};
+            state.hints = [];
+            for (const p of state.players) { p.readDocs = []; p.flaggedIds = []; }
             logEvent(room.code, 'start_game', player.id, { players: activePlayers.map(p => ({ name: p.name, roleId: p.roleId, isAI: p.isAI })) });
             applyPhase(room, 0, 'start');
             if (pack.ai?.opening) systemMessage(room, pack.ai.opening, 'dm');
@@ -2203,6 +2530,75 @@ const requestHandler = async (req, res) => {
                     return sendJson(res, 500, { error: e.message || 'TTS 生成失败' });
                 }
                 return;
+            }
+            if (sub === '/hint' && req.method === 'POST') {
+                const { room, player } = requireRoomPlayer(req, url2, code);
+                const body = await readBody(req);
+                const level = Number(body.level);
+                if (![1, 2, 3].includes(level)) return sendJson(res, 400, { error: '无效的提示等级（仅支持 1/2/3）' });
+                const state = room.state;
+                const phase = getPhase(room);
+                if (state.status !== 'playing') return sendJson(res, 400, { error: '当前阶段无法请求提示' });
+                if (phase.isVote || phase.isReveal) return sendJson(res, 400, { error: '当前阶段无法请求提示' });
+                const pack = packs.get(room.pack_id);
+                const levelName = level === 1 ? '提示方向' : level === 2 ? '提示关键线索' : '直接答案';
+                let text = '';
+                const fallback = phase.hints?.[String(level)] || phase.hints?.[level] || '';
+                if (llmReady() && (state.aiMeta?.llmCalls || 0) < llmRuntime.maxCallsPerRoom) {
+                    try {
+                        const role = player.roleId ? pack._roles.get(player.roleId) : null;
+                        const profile = pack.ai?.roleProfiles?.[player.roleId] || {};
+                        const publicClues = Object.entries(state.clueOwners || {})
+                            .filter(([, v]) => v.owner === 'public')
+                            .map(([id]) => { const c = pack._clues?.get(id); return c ? `${c.id}「${c.title || ''}」` : id; });
+                        const roleClues = player.roleId ? (pack._clues ? pack.clues.filter(c => state.clueOwners?.[c.id]?.owner === player.id).map(c => `${c.id}「${c.title || ''}」`) : []) : [];
+                        const roleReadDocs = player.roleId ? (player.readDocs || []).map(id => pack._materials?.get(id)?.title || id) : [];
+                        const msgs = db.prepare('SELECT * FROM messages WHERE room_code = ? AND thread_id = ? ORDER BY id DESC LIMIT 30').all(room.code, 'public').reverse();
+                        const chat = msgs.map(m => m.kind === 'chat' ? `[${m.sender_name}] ${m.text}` : `[系统] ${m.text}`).join('\n');
+                        const tasks = role ? roleTaskList(role) : [];
+                        const levelRule = level === 1
+                            ? '只给思考方向/下一步该关注什么，不要点名具体线索编号，也不要直接说出答案。'
+                            : level === 2
+                                ? '指出关键线索、关键文件或矛盾点，帮助玩家推进推理，但不要直接说出真凶/结局。'
+                                : '直接给出当前阶段可确认的关键答案或推理结论（凶手身份/关键秘密等），并简要说明依据。';
+                        const sys = `你是线上剧本杀《${pack.title}》的 AI 主持/DM。现在是【${phase.name}】，阶段说明：${phase.instructions || ''}
+请求提示的玩家：${player.name}${role ? `，扮演【${role.name}】` : ''}。
+角色公开人设：${profile.publicIdentity || role?.name || ''}
+角色秘密/目标（仅供你把控提示尺度，不要直接全部说出）：${profile.secret || ''}${tasks.length ? `；任务：${tasks.join('；')}` : ''}
+公开线索：${publicClues.length ? publicClues.join('、') : '暂无'}
+该玩家持有线索：${roleClues.length ? roleClues.join('、') : '暂无'}
+该玩家已读必读文件：${roleReadDocs.length ? roleReadDocs.join('、') : '暂无'}
+最近公共讨论：
+${chat || '（暂无）'}
+本次提示等级：${level}（${levelName}）。
+要求：${levelRule}
+只输出简体中文提示文本，2-4 句话，不要 markdown，不要提“提示词”“系统”等词，不要泄露其他玩家的私密线索。`;
+                        const raw = await callLLM([
+                            { role: 'system', content: sys },
+                            { role: 'user', content: `请给出等级 ${level} 的提示。只输出提示正文。` },
+                        ], { maxTokens: Math.min(320, llmRuntime.maxTokens), temperature: 0.7, timeoutMs: 60000 });
+                        text = String(raw || '').trim().slice(0, 1200);
+                        if (!text) throw new Error('模型返回空内容');
+                        if (!state.aiMeta) state.aiMeta = { llmCalls: 0, players: {} };
+                        state.aiMeta.llmCalls = (state.aiMeta.llmCalls || 0) + 1;
+                    } catch (e) {
+                        console.warn('[hint-llm]', e.message);
+                    }
+                }
+                if (!text && fallback) text = String(fallback);
+                if (!text) return sendJson(res, 400, { error: '本地大模型未就绪，且剧本未配置阶段提示文本' });
+                if (!Array.isArray(state.hints)) state.hints = [];
+                const hint = {
+                    id: newId(), playerId: player.id, playerName: player.name,
+                    roleId: player.roleId || null, roleName: player.roleId ? pack._roles.get(player.roleId)?.name : null,
+                    level, levelName, phaseId: phase.id, phaseName: phase.name,
+                    text, ts: now(),
+                };
+                state.hints.push(hint);
+                logEvent(room.code, 'hint', player.id, { level, phaseId: phase.id, chars: text.length });
+                saveRoom(room);
+                broadcast(code);
+                return sendJson(res, 200, { ok: true, hint });
             }
             if (sub === '/export' && req.method === 'GET') {
                 const room = getRoom(code);

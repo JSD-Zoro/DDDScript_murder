@@ -19,6 +19,14 @@
 - 最终暗投 + 公开投票 + 有效暗投票合并计票，解锁结局页与真相手册。
 - 主持台：玩家状态、线索堆、发线索、DM 资料（组织者手册/真相/角色本）、导出整局 JSON 记录。
 
+### 主持与推理辅助（v6）
+- **房主补位**：大厅可由房主接管 AI/空缺席位；游戏中也可在主持台把某位真人玩家转为 AI 自动补位，或由房主接管 AI 角色（继承其线索、AP、已读文件与标记）。
+- **阶段计时**：每幕按 `phases[].durationSeconds` 自动初始化倒计时，所有玩家顶部实时可见；房主可自定义分钟数、暂停/继续、+1/+5/+10 分钟延时与清除，时间到会提示全体。
+- **搜索、筛选与重点标记**：线索墙支持按编号/标题/区域搜索、按 A/B/C 类筛选、只看重点；必读资料支持搜索、已读/未读筛选与只看重点。可给线索和资料打 ★ 重点标记（仅自己可见）。
+- **推理白板**：所有玩家共享并实时同步的时间线、人物关系图（SVG）与线索便签；可关联线索/资料图片，创建者或房主可删除。
+- **AI 主持分级提示**：玩家可向 AI 主持请求三级提示（思考方向 / 关键线索与矛盾点 / 当前阶段可直接确认的答案）。优先使用已配置的大模型，失败或未配置时回退到 manifest 的阶段 `hints` 文本；提示仅请求者本人可见。
+- **多结局、任务判定与复盘报告**：游戏结束时按 manifest 的 `endings` 条件判定结局；自动生成每位玩家的评分明细（投票正确、暗投有效、个人任务、公开线索、必读文件等，由 `scoring` 配置）与个人任务完成情况（本人或房主可在复盘页勾选判定）。
+
 ### AI 主持与 AI 玩家
 - **AI 主持（规则引擎）**：自动推进阶段、处理调查/AP、特殊事件、计票与复盘；支持关闭后由房主手动主持。
 - **AI 补位**：大厅可为空缺角色添加 AI 玩家，自动读本、按顺序调查、选择是否公开线索、回答特殊事件与投票。
@@ -73,12 +81,14 @@ packs/<packId>/
 ```
 
 - `roles[]`: `id/name/realName/cover/segmentPages({"1":[],"2":[],"3":[]})/endingImage/tasks({act1,act2,act3})/ttsVoice`
-- `phases[]`: `id/name/shortName/segment/apGrant/allowedRounds/openAreas/privateChat/allowSafe/isVote/isReveal/instructions/speakingOrder?`
+- `phases[]`: `id/name/shortName/segment/apGrant/allowedRounds/openAreas/privateChat/allowSafe/isVote/isReveal/instructions/speakingOrder?/durationSeconds/hints({"1","2","3"})`
 - `areas[]`: `id/name/ownerRole/numbers`
 - `clues[]`: `id/number/round/area/title/image`
 - `speakingOrder`: 角色 id 顺序；省略则每幕随机
 - `docs`: `public/organizer/truth/background`
 - `special`: 特殊事件配置（如密码事件、步骤与有效性规则）
+- `scoring`: 评分规则，如 `{correctVote, validSpecialVote, taskEach, shareClue, docRead, max}`
+- `endings[]`: 多结局配置，`{id,title,text,image?,condition}`；`condition` 支持 `accusedEquals/accusedNotEquals/accusedIn/voteTie/noVote`
 - `ai`: `opening/dmVoice/murdererRoleId/roleProfiles`
 
 ## 说明与限制

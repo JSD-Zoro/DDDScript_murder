@@ -19,6 +19,11 @@
     refreshTimer: null,
     lastPhaseKey: '',
     publicUrl: '',
+    clueSearch: '', clueRound: '', clueOnlyFlagged: false,
+    docSearch: '', docStatus: '', docOnlyFlagged: false,
+    hintLoading: null,
+    clockOffset: 0,
+    lastExpiredTimerKey: null,
     autoVoice: (function(){ try { return localStorage.getItem('jb_auto_voice') === '1'; } catch { return false; } })(),
     lastSpokenMsgId: null,
     ttsQueue: [],
@@ -135,6 +140,7 @@
       return;
     }
     app.state = r.data;
+    app.clockOffset = (r.data.serverNow || Date.now()) - Date.now();
     // clear active thread if no longer exists / not accepted
     if (app.activeThreadId) {
       const t = app.state.myThreads.find(x => x.id === app.activeThreadId);
@@ -216,6 +222,40 @@
     if (chatBox) chatBox.scrollTop = chatBox.scrollHeight;
     const privBox = document.getElementById('private-chat-box');
     if (privBox) privBox.scrollTop = privBox.scrollHeight;
+    updateTimerDisplay();
+  }
+
+  function timerRemainingMs(t) {
+    if (!t) return null;
+    if (t.running) return Math.max(0, (t.endsAt || 0) - (Date.now() + app.clockOffset));
+    return Math.max(0, t.remainingMs || 0);
+  }
+  function fmtClock(ms) {
+    const total = Math.max(0, Math.ceil(ms / 1000));
+    const m = Math.floor(total / 60), s = total % 60;
+    return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  }
+  function updateTimerDisplay() {
+    const el = document.getElementById('phase-timer');
+    const st = app.state;
+    if (!el) return;
+    const t = st?.timer;
+    if (!t) { el.style.display = 'none'; return; }
+    el.style.display = '';
+    const ms = timerRemainingMs(t);
+    const expired = ms <= 0;
+    if (expired) {
+      el.textContent = '⏰ 时间到';
+      el.className = 'chip warn';
+      const key = `${st.code}:${st.phaseIndex}:${t.endsAt || t.remainingMs}`;
+      if (app.lastExpiredTimerKey !== key) {
+        app.lastExpiredTimerKey = key;
+        toast('阶段时间到！房主可在主持台延时或切换阶段', true);
+      }
+      return;
+    }
+    el.textContent = `${t.running ? '⏱' : '⏸'} ${fmtClock(ms)}`;
+    el.className = 'chip ' + (ms <= 5 * 60 * 1000 ? 'warn' : 'ok');
   }
 
   // ---- Landing ----
@@ -296,7 +336,7 @@
       if (occupied) {
         statusHtml = `<span class="sub">${esc(occupied.name)} ${occupied.isAI ? '<span class="chip warn">AI 托管</span>' : occupied.isHost ? '<span class="chip">房主</span>' : ''}</span>`;
         if (mine) actions += `<button class="btn small" disabled>已选择</button>`;
-        if (occupied.isAI && me.isHost) actions += `<button class="btn small danger" data-action="toggle-ai" data-role="${r.id}">取消 AI</button>`;
+        if (occupied.isAI && me.isHost) actions += `<button class="btn small danger" data-action="toggle-ai" data-role="${r.id}">取消 AI</button>` + `<button class="btn small primary" data-action="host-claim-role" data-role="${r.id}">房主补位</button>`;
       } else {
         actions += `<button class="btn small primary" data-action="select-role" data-role="${r.id}">选择此角色</button>`;
         if (me.isHost) actions += `<button class="btn small" data-action="toggle-ai" data-role="${r.id}">AI 补位</button>`;
@@ -382,6 +422,7 @@
         ? { id: 'materials', label: '必读文件', badge: unreadDocs > 0 ? unreadDocs : null }
         : { id: 'clues', label: '线索', badge: me.ap > 0 ? `AP ${me.ap}` : null },
       { id: 'chat', label: '讨论' },
+      { id: 'board', label: '白板' },
       { id: 'private', label: '私聊' },
       { id: 'voice', label: app.voice.joined ? '语音 ●' : '语音' },
       { id: 'vote', label: '投票', hidden: !(phase.isVote || (isFinished && st.vote?.result)) },
@@ -404,6 +445,7 @@
         <span class="chip accent">${esc(phase.name)}</span>
         ${me.roleName ? `<span class="chip">你的角色：${esc(me.roleName)}</span>` : `<span class="chip">主持/旁观</span>`}
         ${me.roleId && !readingMode ? `<span class="chip ${me.ap > 0 ? 'ok' : 'warn'}">AP ${me.ap}</span>` : ''}
+        <span id="phase-timer" class="chip ok" style="display:none"></span>
         ${app.voice.joined ? `<span class="chip ok">🔊 语音中${app.voice.muted ? '（静音）' : ''}</span>` : ''}
         <button class="btn small ghost" data-action="leave-room">退出</button>
       </div>
@@ -424,6 +466,7 @@
       case 'materials': return renderMaterialsTab(st);
       case 'chat': return renderChatTab(st);
       case 'private': return renderPrivateTab(st);
+      case 'board': return renderBoardTab(st);
       case 'voice': return renderVoiceTab(st);
       case 'vote': return renderVoteTab(st);
       case 'host': return renderHostTab(st);
@@ -584,29 +627,150 @@
     </div>`;
   }
 
+  // ---- Shared deduction board: timeline / relationship graph / sticky notes ----
+  function renderBoardTab(st) {
+    const board = st.board || { timeline: [], relations: [], notes: [] };
+    const roles = st.pack.roles || [];
+    const me = st.you;
+    const refs = [];
+    const seen = new Set();
+    if (st.readingMode) {
+      for (const m of (st.materials || [])) if (!seen.has(m.id)) { seen.add(m.id); refs.push({ id: m.id, title: m.title, image: m.image }); }
+    }
+    for (const c of [...(st.myClues || []), ...(st.publicClues || [])]) {
+      if (!seen.has(c.id)) { seen.add(c.id); refs.push({ id: c.id, title: `${c.id} ${c.title || ''}`, image: c.image }); }
+    }
+    const refMap = new Map(refs.map(r => [r.id, r]));
+    const canDel = (it) => it.authorId === me.id || me.isHost;
+    const timeline = [...(board.timeline || [])].sort((a, b) => String(a.time || '').localeCompare(String(b.time || ''), 'zh-CN', { numeric: true }));
+    const relations = board.relations || [];
+    const notes = [...(board.notes || [])].reverse();
+
+    // SVG relationship graph
+    let graphHtml = '<p class="muted small">还没有角色节点。</p>';
+    if (roles.length) {
+      const W = 860, H = 440, cx = W / 2, cy = H / 2 + 8;
+      const R = roles.length <= 2 ? 130 : roles.length <= 4 ? 160 : 190;
+      const pos = {};
+      roles.forEach((r, i) => {
+        const ang = -Math.PI / 2 + i * 2 * Math.PI / roles.length;
+        pos[r.id] = { x: cx + R * Math.cos(ang), y: cy + R * Math.sin(ang) };
+      });
+      graphHtml = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;max-height:460px;background:var(--bg-soft);border:1px solid var(--line);border-radius:12px">
+        <defs><marker id="board-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#d4a24c"/></marker></defs>
+        ${relations.map(r => {
+          const a = pos[r.fromRole], b = pos[r.toRole];
+          if (!a || !b) return '';
+          const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+          const label = (r.label || '').slice(0, 14);
+          const lw = Math.max(60, label.length * 13 + 18);
+          return `<g><line x1="${a.x}" y1="${a.y}" x2="${b.x}" y2="${b.y}" stroke="#d4a24c" stroke-width="2" opacity=".75" marker-end="url(#board-arrow)"/><rect x="${mx - lw / 2}" y="${my - 12}" width="${lw}" height="24" rx="7" fill="#1b1815" stroke="#3a322a"/><text x="${mx}" y="${my + 5}" text-anchor="middle" font-size="12" fill="#f0e9df">${esc(label)}</text></g>`;
+        }).join('')}
+        ${roles.map(r => {
+          const p = pos[r.id];
+          const nm = r.name.length > 6 ? r.name.slice(0, 6) : r.name;
+          return `<g><circle cx="${p.x}" cy="${p.y}" r="44" fill="#2a2520" stroke="#d4a24c" stroke-width="2"/><text x="${p.x}" y="${p.y - 10}" text-anchor="middle" font-size="11" fill="#a89d8e">角色</text><text x="${p.x}" y="${p.y + 10}" text-anchor="middle" font-size="13" font-weight="700" fill="#f0e9df">${esc(nm)}</text></g>`;
+        }).join('')}
+      </svg>`;
+    }
+
+    return `
+    <div class="section">
+      <h3>推理白板</h3>
+      <p class="muted small" style="margin-top:0">所有玩家共享并实时同步：可以补充时间线、画人物关系、贴线索便签。玩家可以删除自己创建的条目，房主可以删除任何条目。</p>
+    </div>
+    <div class="section">
+      <h3>时间线</h3>
+      <div class="row" style="margin-bottom:10px">
+        <input id="tl-time" type="text" placeholder="时间（如 21:00 / 第一日清晨）" style="width:200px;background:var(--bg-soft);border:1px solid var(--line);border-radius:8px;padding:7px" />
+        <input id="tl-title" type="text" placeholder="事件标题（可选）" style="flex:1;min-width:140px;background:var(--bg-soft);border:1px solid var(--line);border-radius:8px;padding:7px" />
+        <input id="tl-text" type="text" placeholder="事件内容 / 推理" style="flex:2;min-width:180px;background:var(--bg-soft);border:1px solid var(--line);border-radius:8px;padding:7px" />
+        <button class="btn small primary" data-action="board-add-timeline">添加时间线</button>
+      </div>
+      ${timeline.length ? `<div class="thread-list">${timeline.map(t => `
+        <div class="thread-item">
+          <div style="flex:1">
+            <div><b>${esc(t.time || '—')}</b> ${esc(t.title || '')} <span class="muted small">· ${esc(t.authorName || '')}</span></div>
+            ${t.text ? `<div class="small" style="margin-top:3px">${esc(t.text)}</div>` : ''}
+          </div>
+          ${canDel(t) ? `<button class="btn small danger" data-action="board-delete" data-kind="timeline" data-id="${esc(t.id)}">删除</button>` : ''}
+        </div>`).join('')}</div>` : '<p class="muted small">还没有时间线事件。</p>'}
+    </div>
+    <div class="section">
+      <h3>人物关系图</h3>
+      ${graphHtml}
+      <div class="row" style="margin-top:10px">
+        <select id="rel-from" style="background:var(--bg-soft);border:1px solid var(--line);border-radius:8px;padding:7px">${roles.map(r => `<option value="${esc(r.id)}">${esc(r.name)}</option>`).join('')}</select>
+        <span class="muted">→</span>
+        <select id="rel-to" style="background:var(--bg-soft);border:1px solid var(--line);border-radius:8px;padding:7px">${roles.map(r => `<option value="${esc(r.id)}">${esc(r.name)}</option>`).join('')}</select>
+        <input id="rel-label" type="text" placeholder="关系说明（如：父子 / 怀疑 / 雇佣）" style="flex:1;min-width:180px;background:var(--bg-soft);border:1px solid var(--line);border-radius:8px;padding:7px" />
+        <button class="btn small primary" data-action="board-add-relation">添加关系</button>
+      </div>
+      ${relations.length ? `<div class="row" style="margin-top:8px">${relations.map(r => `<span class="chip">${esc(roleName(st, r.fromRole))} → ${esc(roleName(st, r.toRole))}：${esc(r.label)} ${canDel(r) ? `<button class="btn small ghost" data-action="board-delete" data-kind="relations" data-id="${esc(r.id)}">×</button>` : ''}</span>`).join('')}</div>` : '<p class="muted small" style="margin-top:8px">还没有人物关系，选择两个角色并填写关系说明。</p>'}
+    </div>
+    <div class="section">
+      <h3>线索便签 / 白板</h3>
+      <div class="row" style="margin-bottom:10px;align-items:flex-start">
+        <textarea id="note-text" rows="2" maxlength="1500" placeholder="写一条推理 / 疑点 / 线索关联…" style="flex:2;min-width:220px;background:var(--bg-soft);border:1px solid var(--line);border-radius:10px;padding:9px;resize:vertical"></textarea>
+        <select id="note-ref" style="flex:1;min-width:160px;background:var(--bg-soft);border:1px solid var(--line);border-radius:8px;padding:7px">
+          <option value="">不关联线索 / 资料</option>
+          ${refs.map(r => `<option value="${esc(r.id)}">${esc(r.title)}</option>`).join('')}
+        </select>
+        <button class="btn small primary" data-action="board-add-note">贴上白板</button>
+      </div>
+      ${notes.length ? `<div class="notes-grid">${notes.map(n => {
+        const ref = n.refId ? refMap.get(n.refId) : null;
+        return `<div class="sticky-note">
+          <div class="small muted">${esc(n.authorName || '')}</div>
+          <div style="margin-top:4px;white-space:pre-wrap">${esc(n.text)}</div>
+          ${ref ? `<div class="row" style="margin-top:6px;align-items:center"><img src="${esc(ref.image)}" alt="" data-lightbox="${esc(ref.image)}" style="width:64px;height:64px;object-fit:cover;border-radius:6px;cursor:zoom-in" /><span class="small muted">${esc(ref.title)}</span></div>` : ''}
+          <div class="row between" style="margin-top:8px">${canDel(n) ? `<button class="btn small danger" data-action="board-delete" data-kind="notes" data-id="${esc(n.id)}">删除</button>` : '<span></span>'}</div>
+        </div>`;
+      }).join('')}</div>` : '<p class="muted small">白板上还没有便签。</p>'}
+    </div>`;
+  }
+
   // ---- Reading materials tab (no AP / clue system) ----
   function renderMaterialsTab(st) {
     const me = st.you;
     const phase = st.phase;
     const mats = st.materials || [];
     const prog = st.materialsProgress;
+    const flagged = new Set(st.myFlagged || []);
     if (!me.roleId) {
+      const q = (app.docSearch || '').trim().toLowerCase();
+      const shown = mats.filter(m => !q || `${m.title} ${m.id}`.toLowerCase().includes(q));
       return `
       <div class="section">
         <h3>必读文件视图（房主/旁观）</h3>
         <p class="muted small">当前没有扮演角色；以下为全部资料素材。玩家扮演角色后只会看到属于该角色、并随幕解锁的必读文件。</p>
-        ${mats.length ? `<div class="docs-grid">${mats.map(m => `
+        <div class="row">
+          <input id="doc-search" type="text" value="${esc(app.docSearch)}" placeholder="搜索资料标题…" style="flex:1;min-width:180px;background:var(--bg-soft);border:1px solid var(--line);border-radius:8px;padding:7px" />
+        </div>
+        ${shown.length ? `<div class="docs-grid" style="margin-top:10px">${shown.map(m => `
           <div class="doc-card"><img src="${esc(m.image)}" alt="${esc(m.title)}" data-lightbox="${esc(m.image)}" />
-          <div class="t">${esc(m.title)}</div></div>`).join('')}</div>` : '<span class="muted">暂无资料</span>'}
+          <div class="t">${esc(m.title)}</div></div>`).join('')}</div>` : '<span class="muted">没有匹配的资料</span>'}
       </div>`;
     }
-    const cur = mats.filter(m => m.isCurrent);
-    const prev = mats.filter(m => !m.isCurrent);
+    const q = (app.docSearch || '').trim().toLowerCase();
+    const match = (m) => {
+      if (app.docStatus === 'unread' && m.read) return false;
+      if (app.docStatus === 'read' && !m.read) return false;
+      if (app.docOnlyFlagged && !flagged.has(m.id)) return false;
+      if (q && !`${m.title} ${m.id}`.toLowerCase().includes(q)) return false;
+      return true;
+    };
+    const curAll = mats.filter(m => m.isCurrent);
+    const prevAll = mats.filter(m => !m.isCurrent);
+    const cur = curAll.filter(match);
+    const prev = prevAll.filter(match);
     const card = (m) => `
       <div class="doc-card material-card">
         <img src="${esc(m.image)}" alt="${esc(m.title)}" data-lightbox="${esc(m.image)}" />
         <div class="t">
-          <div><b>${esc(m.title)}</b></div>
+          <div class="row between" style="gap:4px"><b>${esc(m.title)}</b>
+            <button class="btn small ghost" data-action="toggle-flag" data-id="${esc(m.id)}" title="重点标记">${flagged.has(m.id) ? '★' : '☆'}</button>
+          </div>
           <div class="small-gap" style="margin-top:6px">
             ${m.read ? '<span class="chip ok">✓ 已读</span>' : `<button class="btn small primary" data-action="mark-doc-read" data-doc="${esc(m.id)}">标记已读</button>`}
           </div>
@@ -621,7 +785,17 @@
         </div>
         ${prog ? `<span class="chip ${prog.unread?.length ? 'warn' : 'ok'}">已读 ${prog.read}/${prog.total}</span>` : ''}
       </div>
-      ${cur.length ? `<div class="docs-grid" style="margin-top:12px">${cur.map(card).join('')}</div>` : '<p class="muted small">本幕没有必读文件。</p>'}
+      <div class="row" style="margin-top:10px">
+        <input id="doc-search" type="text" value="${esc(app.docSearch)}" placeholder="搜索资料标题…" style="flex:2;min-width:180px;background:var(--bg-soft);border:1px solid var(--line);border-radius:8px;padding:7px" />
+        <select id="doc-status-filter" style="background:var(--bg-soft);border:1px solid var(--line);border-radius:8px;padding:7px">
+          <option value="" ${!app.docStatus ? 'selected' : ''}>全部状态</option>
+          <option value="unread" ${app.docStatus === 'unread' ? 'selected' : ''}>未读</option>
+          <option value="read" ${app.docStatus === 'read' ? 'selected' : ''}>已读</option>
+        </select>
+        <label class="check-row" style="margin:0"><input id="doc-only-flagged" type="checkbox" ${app.docOnlyFlagged ? 'checked' : ''} /> 只看重点</label>
+        <span class="muted small">显示 ${cur.length + prev.length}/${mats.length}</span>
+      </div>
+      ${cur.length ? `<div class="docs-grid" style="margin-top:12px">${cur.map(card).join('')}</div>` : '<p class="muted small" style="margin-top:10px">本幕没有匹配的必读文件。</p>'}
     </div>
     ${prev.length ? `<details class="section"><summary><b>往幕必读文件（${prev.length}）</b></summary><div class="docs-grid" style="margin-top:10px">${prev.map(card).join('')}</div></details>` : ''}`;
   }
@@ -723,13 +897,26 @@
       </div>`;
     }).join('');
 
-    const myClues = st.myClues || [];
+    const allMyClues = st.myClues || [];
+    const allPubClues = st.publicClues || [];
+    const flaggedClues = new Set(st.myFlagged || []);
+    const cq = (app.clueSearch || '').trim().toLowerCase();
+    const areaNameOf = (aid) => st.pack.areas?.find(a => a.id === aid)?.name || aid || '';
+    const clueMatch = (c) => {
+      if (app.clueRound && c.round !== app.clueRound) return false;
+      if (app.clueOnlyFlagged && !flaggedClues.has(c.id)) return false;
+      if (cq && !`${c.id} ${c.title || ''} ${areaNameOf(c.area)}`.toLowerCase().includes(cq)) return false;
+      return true;
+    };
+    const myClues = allMyClues.filter(clueMatch);
+    const pubClues = allPubClues.filter(clueMatch);
+    const starBtn = (c) => c.id === 'SAFE_DOSSIER' ? '' : `<button class="btn small ghost" data-action="toggle-flag" data-id="${esc(c.id)}" title="重点标记">${flaggedClues.has(c.id) ? '★' : '☆'}</button>`;
     const myClueHtml = myClues.length ? `<div class="clue-grid">
       ${myClues.map(c => `
         <div class="clue-card">
           <img src="${esc(c.image)}" alt="${esc(c.id)}" data-lightbox="${esc(c.image)}" />
           <div class="meta">
-            <div><span class="cid">${esc(c.id)}</span> ${esc(c.title || '')}</div>
+            <div class="row between" style="gap:4px"><div><span class="cid">${esc(c.id)}</span> ${esc(c.title || '')}</div>${starBtn(c)}</div>
             <div class="muted">${esc(c.round)} 类线索</div>
             <div class="ops">
               <button class="btn small" data-action="share-clue" data-clue="${esc(c.id)}">公开</button>
@@ -737,19 +924,18 @@
             </div>
           </div>
         </div>`).join('')}
-    </div>` : '<p class="muted small">你还没有获得任何线索。点击上方区域进行调查。</p>';
+    </div>` : `<p class="muted small">${allMyClues.length ? '没有匹配搜索/筛选条件的线索。' : '你还没有获得任何线索。点击上方区域进行调查。'}</p>`;
 
-    const pubClues = st.publicClues || [];
     const pubClueHtml = pubClues.length ? `<div class="clue-grid">
       ${pubClues.map(c => `
         <div class="clue-card">
           <img src="${esc(c.image)}" alt="${esc(c.id)}" data-lightbox="${esc(c.image)}" />
           <div class="meta">
-            <div><span class="cid">${c.id === 'SAFE_DOSSIER' ? '特殊事件' : esc(c.id)}</span> ${esc(c.title || '')}</div>
+            <div class="row between" style="gap:4px"><div><span class="cid">${c.id === 'SAFE_DOSSIER' ? '特殊事件' : esc(c.id)}</span> ${esc(c.title || '')}</div>${starBtn(c)}</div>
             <div class="muted">${c.round === 'S' ? '特殊档案' : esc(c.round) + ' 类线索'}</div>
           </div>
         </div>`).join('')}
-    </div>` : '<p class="muted small">还没有公开线索。</p>';
+    </div>` : `<p class="muted small">${allPubClues.length ? '没有匹配搜索/筛选条件的线索。' : '还没有公开线索。'}</p>`;
 
     return `
     <div class="section">
@@ -766,11 +952,23 @@
       <p class="muted small" style="margin-top:8px">规则：每次调查消耗 1 AP；A 类线索第一幕开放，A/B 类第二幕开放；C 类（深入线索）需满足特定条件，由主持/DM 发放。玩家不能调查自己的房间。</p>
     </div>
     <div class="section">
-      <h3>我的线索（${myClues.length}）</h3>
+      <h3>线索搜索 / 筛选</h3>
+      <div class="row">
+        <input id="clue-search" type="text" value="${esc(app.clueSearch)}" placeholder="搜索线索编号 / 标题 / 区域…" style="flex:2;min-width:180px;background:var(--bg-soft);border:1px solid var(--line);border-radius:8px;padding:7px" />
+        <select id="clue-round-filter" style="background:var(--bg-soft);border:1px solid var(--line);border-radius:8px;padding:7px">
+          <option value="" ${!app.clueRound ? 'selected' : ''}>全部回合</option>
+          ${['A', 'B', 'C'].map(r => `<option value="${r}" ${app.clueRound === r ? 'selected' : ''}>${r} 类线索</option>`).join('')}
+        </select>
+        <label class="check-row" style="margin:0"><input id="clue-only-flagged" type="checkbox" ${app.clueOnlyFlagged ? 'checked' : ''} /> 只看重点</label>
+        <span class="muted small">显示 ${myClues.length + pubClues.length}/${allMyClues.length + allPubClues.length}</span>
+      </div>
+    </div>
+    <div class="section">
+      <h3>我的线索（${myClues.length}/${allMyClues.length}）</h3>
       ${myClueHtml}
     </div>
     <div class="section">
-      <h3>公共线索墙（${pubClues.length}）</h3>
+      <h3>公共线索墙（${pubClues.length}/${allPubClues.length}）</h3>
       ${pubClueHtml}
     </div>`;
   }
@@ -794,6 +992,22 @@
   function renderChatTab(st) {
     const msgs = (st.messages || []).filter(m => m.threadId === 'public');
     const sp = st.speaking;
+    const canHint = st.status === 'playing' && !st.phase.isVote && !st.phase.isReveal;
+    const hints = st.myHints || [];
+    const hintsHtml = st.status === 'playing' ? `
+    <div class="section">
+      <h3>AI 主持 · 分级提示</h3>
+      <p class="muted small" style="margin-top:0">卡住时可以按需向 AI 主持求助：等级 1 只提示思考方向；等级 2 提示关键线索/文件/矛盾点；等级 3 直接给出当前阶段可确认的答案。提示仅自己可见。</p>
+      <div class="small-gap">
+        <button class="btn small" data-action="hint-request" data-level="1" ${!canHint || app.hintLoading ? 'disabled' : ''}>💡 提示方向</button>
+        <button class="btn small" data-action="hint-request" data-level="2" ${!canHint || app.hintLoading ? 'disabled' : ''}>🔍 提示关键线索</button>
+        <button class="btn small danger" data-action="hint-request" data-level="3" ${!canHint || app.hintLoading ? 'disabled' : ''}>📖 直接答案</button>
+        ${app.hintLoading ? `<span class="muted small">AI 主持思考中（等级 ${app.hintLoading}）…本地模型可能需要几秒</span>` : ''}
+      </div>
+      ${hints.length ? `<div class="stack" style="margin-top:10px">
+        ${hints.map(h => `<div class="msg dm"><div class="sender">${esc(h.levelName || ('等级 ' + h.level))} · ${esc(h.phaseName || '')} · ${fmtTime(h.ts)}</div><div>${esc(h.text)}</div></div>`).join('')}
+      </div>` : '<p class="muted small" style="margin-top:8px">还没有请求过提示。</p>'}
+    </div>` : '';
     let speakingHtml = '';
     if (sp && sp.order && sp.order.length) {
       const cur = sp.current;
@@ -820,6 +1034,7 @@
     }
     return `
     ${speakingHtml}
+    ${hintsHtml}
     <div class="section">
       <h3>公共讨论</h3>
       <div class="chat-box" id="public-chat-box">${renderMessages(msgs, st.you.id, st)}</div>
@@ -1242,7 +1457,11 @@
     if (!me.isHost) return `<div class="section">仅房主可访问主持台。</div>`;
     const phase = st.phase;
     const hd = st.hostData || {};
-    const players = st.players.map(p => `
+    const players = st.players.map(p => {
+      const ops = [];
+      if (!p.isHost && !p.isAI) ops.push(`<button class="btn small" data-action="host-seat-ai" data-player="${esc(p.id)}">AI 补位</button>`);
+      if (p.isAI && !me.roleId) ops.push(`<button class="btn small primary" data-action="host-claim-role" data-role="${esc(p.roleId)}">房主补位</button>`);
+      return `
       <tr>
         <td>${esc(p.name)} ${p.id === me.id ? '<span class="chip accent">我</span>' : ''}</td>
         <td>${p.roleName ? esc(p.roleName) : '<span class="muted">主持/旁观</span>'}</td>
@@ -1251,7 +1470,9 @@
         <td>${p.ap != null ? p.ap : (p.isAI ? '自动' : '—')}</td>
         <td>${p.clueCount != null ? p.clueCount : '—'}</td>
         <td>${p.online ? '在线' : '离线'}</td>
-      </tr>`).join('');
+        <td class="small-gap">${ops.join(' ') || '—'}</td>
+      </tr>`;
+    }).join('');
 
     const clueOptions = (hd.allClues || []).map(c => `<option value="${esc(c.id)}">${esc(c.id)} · ${esc(c.id && st.pack.areas.find(a => a.id === c.area)?.name || c.area)} · ${esc(c.title || '')}</option>`).join('');
     const targetOptions = ['<option value="public">公开（所有人可见）</option>']
@@ -1303,9 +1524,24 @@
     </div>
 
     <div class="section">
+      <h3>阶段计时器（所有玩家可见）</h3>
+      <div class="row">
+        <input id="timer-custom-min" type="number" min="1" max="300" placeholder="分钟" style="width:90px;background:var(--bg-soft);border:1px solid var(--line);border-radius:8px;padding:7px" />
+        <button class="btn small" data-action="timer-set-custom">设置倒计时</button>
+        <button class="btn small" data-action="timer-pause" ${!st.timer?.running ? 'disabled' : ''}>暂停</button>
+        <button class="btn small" data-action="timer-resume" ${!st.timer || st.timer.running ? 'disabled' : ''}>继续</button>
+        <button class="btn small" data-action="timer-extend" data-seconds="60">+1 分钟</button>
+        <button class="btn small" data-action="timer-extend" data-seconds="300">+5 分钟</button>
+        <button class="btn small" data-action="timer-extend" data-seconds="600">+10 分钟</button>
+        <button class="btn small danger" data-action="timer-clear" ${!st.timer ? 'disabled' : ''}>清除</button>
+      </div>
+      <div class="muted small" style="margin-top:8px">${st.timer ? `当前计时：${st.timer.running ? '运行中' : '已暂停'}，总时长 ${Math.round((st.timer.durationSeconds || 0) / 60)} 分钟；所有玩家顶部都可见倒计时。` : '当前没有计时器；可在此设置并随时延时，所有玩家都会看到。'}</div>
+    </div>
+
+    <div class="section">
       <h3>玩家状态</h3>
       <div class="table-wrap"><table>
-        <thead><tr><th>玩家</th><th>角色</th><th>类型</th><th>可进下一幕</th><th>AP</th><th>线索数</th><th>状态</th></tr></thead>
+        <thead><tr><th>玩家</th><th>角色</th><th>类型</th><th>可进下一幕</th><th>AP</th><th>线索数</th><th>状态</th><th>补位/操作</th></tr></thead>
         <tbody>${players}</tbody>
       </table></div>
     </div>
@@ -1343,7 +1579,35 @@
     const result = st.vote?.result;
     const truthDocs = st.truthDocs || [];
     const ending = st.script?.endingImage;
+    const report = st.report;
+    const endingCfg = report?.ending;
+    const reportHtml = report ? `
+    <div class="section">
+      <h3>结局判定：${esc(endingCfg?.title || '游戏结束')}</h3>
+      <p style="margin-top:4px">${esc(endingCfg?.text || '')}</p>
+      ${endingCfg?.image ? `<img class="ending-img" src="${esc(endingCfg.image)}" alt="结局" data-lightbox="${esc(endingCfg.image)}" />` : ''}
+    </div>
+    <div class="section">
+      <h3>评分与个人任务判定</h3>
+      <p class="muted small" style="margin-top:0">评分由 manifest 配置自动计算；个人任务可在下方勾选判定（本人或房主可修改）。</p>
+      <div class="stack">
+        ${(report.players || []).map(p => `
+          <div class="section" style="background:var(--panel-2);margin-bottom:0">
+            <div class="row between">
+              <div><b>${esc(p.name)}</b> ${p.isAI ? '<span class="chip warn">AI</span>' : ''} <span class="muted small">· ${esc(p.roleName || '')}</span></div>
+              <div><b class="ok-text" style="font-size:18px">${p.score} / ${p.max || 100} 分</b></div>
+            </div>
+            <div class="small" style="margin-top:4px">${(p.breakdown || []).length ? p.breakdown.map(b => `${esc(b.label)} +${b.points}`).join('；') : '暂无得分项'}</div>
+            <div class="small muted" style="margin-top:4px">线索 ${p.clueCount} · 公开线索 ${p.sharedClues} · 必读文件 ${p.docsRead}${p.correctVote ? ' · 投票正确' : ''}${p.validSpecialVote ? ' · 暗投有效' : ''}</div>
+            ${(p.tasks || []).length ? `<div style="margin-top:8px">
+              <div class="small"><b>个人任务（${p.taskDone}/${p.tasks.length}）</b></div>
+              ${p.tasks.map(t => `<label class="check-row" style="margin:4px 0;color:var(--text);align-items:flex-start"><input type="checkbox" data-task-player="${esc(p.playerId)}" data-task-index="${t.index}" ${t.done ? 'checked' : ''} ${(me.isHost || me.id === p.playerId) ? '' : 'disabled'} /><span>${esc(t.text)}</span></label>`).join('')}
+            </div>` : '<div class="muted small" style="margin-top:6px">本角色没有个人任务条目。</div>'}
+          </div>`).join('')}
+      </div>
+    </div>` : '';
     return `
+    ${reportHtml}
     <div class="section">
       <h3>复盘与结局</h3>
       ${result ? `<p>${result.accused ? `最终被指认的凶手：<b class="ok-text">${esc(result.accusedRoleName || roleName(st, result.accused))}</b>` : `平票：${(result.tie || []).map(id => esc(roleName(st, id))).join('、')}`}</p>` : ''}
@@ -1711,6 +1975,92 @@
         await doAction('markScriptRead', {});
         return;
       }
+      case 'host-seat-ai': {
+        if (!confirm('将该玩家转为 AI 自动补位？原玩家将失去这个座位的控制权。')) return;
+        await doAction('hostSeatAI', { playerId: el.dataset.player });
+        return;
+      }
+      case 'host-claim-role': {
+        const roleId = el.dataset.role;
+        const role = st.pack.roles.find(r => r.id === roleId);
+        if (!confirm(`确定由房主接管角色「${role?.name || roleId}」？`)) return;
+        await doAction('hostClaimRole', { roleId });
+        return;
+      }
+      case 'timer-set-custom': {
+        const min = Number(document.getElementById('timer-custom-min')?.value);
+        if (!min || min <= 0 || min > 300) return toast('请输入 1-300 之间的分钟数', true);
+        await doAction('timerSet', { seconds: Math.round(min * 60) });
+        toast(`已设置 ${min} 分钟倒计时`);
+        return;
+      }
+      case 'timer-pause': {
+        await doAction('timerPause', {});
+        return;
+      }
+      case 'timer-resume': {
+        await doAction('timerResume', {});
+        return;
+      }
+      case 'timer-extend': {
+        const sec = Number(el.dataset.seconds) || 60;
+        await doAction('timerExtend', { seconds: sec });
+        toast(`已延长 ${Math.round(sec / 60)} 分钟`);
+        return;
+      }
+      case 'timer-clear': {
+        if (!confirm('确定清除当前倒计时？')) return;
+        await doAction('timerClear', {});
+        return;
+      }
+      case 'toggle-flag': {
+        await doAction('toggleFlag', { itemId: el.dataset.id });
+        return;
+      }
+      case 'board-add-timeline': {
+        const time = document.getElementById('tl-time')?.value || '';
+        const title = document.getElementById('tl-title')?.value || '';
+        const text = document.getElementById('tl-text')?.value || '';
+        if (!time.trim() && !title.trim() && !text.trim()) return toast('请填写时间线内容', true);
+        const r = await doAction('boardAdd', { kind: 'timeline', data: { time, title, text } });
+        if (r) for (const id of ['tl-time', 'tl-title', 'tl-text']) { const x = document.getElementById(id); if (x) x.value = ''; }
+        return;
+      }
+      case 'board-add-relation': {
+        const fromRole = document.getElementById('rel-from')?.value || '';
+        const toRole = document.getElementById('rel-to')?.value || '';
+        const label = document.getElementById('rel-label')?.value || '';
+        if (!label.trim()) return toast('请填写关系说明', true);
+        if (fromRole === toRole) return toast('关系两端不能是同一角色', true);
+        const r = await doAction('boardAdd', { kind: 'relations', data: { fromRole, toRole, label } });
+        if (r) { const x = document.getElementById('rel-label'); if (x) x.value = ''; }
+        return;
+      }
+      case 'board-add-note': {
+        const text = document.getElementById('note-text')?.value || '';
+        const refId = document.getElementById('note-ref')?.value || '';
+        if (!text.trim()) return toast('请填写便签内容', true);
+        const r = await doAction('boardAdd', { kind: 'notes', data: { text, refId } });
+        if (r) { const x = document.getElementById('note-text'); if (x) x.value = ''; }
+        return;
+      }
+      case 'board-delete': {
+        if (!confirm('确定删除这条白板内容？')) return;
+        await doAction('boardDelete', { kind: el.dataset.kind, id: el.dataset.id });
+        return;
+      }
+      case 'hint-request': {
+        if (app.hintLoading) return;
+        const level = Number(el.dataset.level) || 1;
+        app.hintLoading = level;
+        render();
+        const r = await api(`/api/rooms/${app.session.roomCode}/hint`, { method: 'POST', body: JSON.stringify({ level }) });
+        app.hintLoading = 0;
+        if (!r.ok) { toast(r.data.error || '请求提示失败', true); render(); return; }
+        await refreshState();
+        toast('AI 主持已给出提示，请查看聊天页');
+        return;
+      }
       case 'pass-search': {
         await doAction('passSearch', {});
         return;
@@ -1976,9 +2326,12 @@
   // ---------------------------------------------------------------------------
   document.addEventListener('click', (e) => { handleClick(e); });
   document.addEventListener('input', (e) => {
-    if (e.target?.id === 'notes-textarea') scheduleNoteSave(e.target.value);
+    const el = e.target;
+    if (el?.id === 'notes-textarea') { scheduleNoteSave(el.value); return; }
+    if (el?.id === 'clue-search') { app.clueSearch = el.value; render(); return; }
+    if (el?.id === 'doc-search') { app.docSearch = el.value; render(); return; }
   });
-  document.addEventListener('change', (e) => {
+  document.addEventListener('change', async (e) => {
     const el = e.target;
     if (el.id === 'auto-voice-toggle') {
       app.autoVoice = !!el.checked;
@@ -1995,6 +2348,18 @@
       app.hostDocs.index = 0;
       app.docModal = buildHostDocPages();
       renderModal();
+      return;
+    }
+    if (el.id === 'clue-round-filter') { app.clueRound = el.value; render(); return; }
+    if (el.id === 'clue-only-flagged') { app.clueOnlyFlagged = !!el.checked; render(); return; }
+    if (el.id === 'doc-status-filter') { app.docStatus = el.value; render(); return; }
+    if (el.id === 'doc-only-flagged') { app.docOnlyFlagged = !!el.checked; render(); return; }
+    if (el.matches?.('input[data-task-player]')) {
+      await doAction('setTaskDone', {
+        playerId: el.dataset.taskPlayer,
+        taskIndex: Number(el.dataset.taskIndex),
+        done: !!el.checked,
+      });
       return;
     }
   });
@@ -2040,5 +2405,6 @@
     }
     render();
   }
+  setInterval(updateTimerDisplay, 500);
   boot();
 })();
