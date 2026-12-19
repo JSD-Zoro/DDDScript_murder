@@ -276,7 +276,7 @@
       <h3>${esc(pack.title)} <span class="muted small">${esc(pack.subtitle || '')}</span></h3>
       <p>${esc(pack.description || '')}</p>
       <div class="pack-roles">
-        ${pack.roles.map(r => `<span class="chip">${esc(r.name)}${r.realName ? ' · ' + esc(r.realName) : ''}</span>`).join('')}
+        ${pack.roles.map(r => `<span class="chip">${esc(r.name)}</span>`).join('')}
       </div>
       <p class="small" style="margin-top:8px">阶段：${pack.phases.map(p => esc(p.shortName || p.name)).join(' → ')}</p>`;
   }
@@ -306,7 +306,6 @@
         <img src="${esc(r.cover)}" alt="${esc(r.name)}" data-lightbox="${esc(r.cover)}" />
         <div class="body">
           <div class="name">${esc(r.name)}</div>
-          <div class="sub">${esc(r.realName || '')}</div>
           ${statusHtml}
           <div class="actions">${actions}</div>
         </div>
@@ -375,13 +374,17 @@
     const me = st.you;
     const phase = st.phase;
     const isFinished = st.status === 'finished';
+    const readingMode = !!st.readingMode;
+    const unreadDocs = st.materialsProgress?.unread?.length || 0;
     const tabs = [
       { id: 'script', label: '剧本' },
-      { id: 'clues', label: '线索', badge: me.ap > 0 ? `AP ${me.ap}` : null },
+      readingMode
+        ? { id: 'materials', label: '必读文件', badge: unreadDocs > 0 ? unreadDocs : null }
+        : { id: 'clues', label: '线索', badge: me.ap > 0 ? `AP ${me.ap}` : null },
       { id: 'chat', label: '讨论' },
       { id: 'private', label: '私聊' },
       { id: 'voice', label: app.voice.joined ? '语音 ●' : '语音' },
-      { id: 'vote', label: '投票', hidden: !(phase.isVote || isFinished) },
+      { id: 'vote', label: '投票', hidden: !(phase.isVote || (isFinished && st.vote?.result)) },
       { id: 'host', label: '主持台', hidden: !me.isHost },
       { id: 'reveal', label: '复盘', hidden: !isFinished },
     ].filter(t => !t.hidden);
@@ -400,7 +403,7 @@
         <span class="chip">房间 <span class="roomcode">${esc(st.code)}</span></span>
         <span class="chip accent">${esc(phase.name)}</span>
         ${me.roleName ? `<span class="chip">你的角色：${esc(me.roleName)}</span>` : `<span class="chip">主持/旁观</span>`}
-        ${me.roleId ? `<span class="chip ${me.ap > 0 ? 'ok' : 'warn'}">AP ${me.ap}</span>` : ''}
+        ${me.roleId && !readingMode ? `<span class="chip ${me.ap > 0 ? 'ok' : 'warn'}">AP ${me.ap}</span>` : ''}
         ${app.voice.joined ? `<span class="chip ok">🔊 语音中${app.voice.muted ? '（静音）' : ''}</span>` : ''}
         <button class="btn small ghost" data-action="leave-room">退出</button>
       </div>
@@ -418,6 +421,7 @@
     switch (app.tab) {
       case 'script': return renderScriptTab(st);
       case 'clues': return renderCluesTab(st);
+      case 'materials': return renderMaterialsTab(st);
       case 'chat': return renderChatTab(st);
       case 'private': return renderPrivateTab(st);
       case 'voice': return renderVoiceTab(st);
@@ -489,14 +493,21 @@
           ${me.readDone ? '<span class="chip ok">已读完剧本</span>' : '<button class="btn primary" data-action="mark-read">已读完剧本</button>'}
         </div>
       </div>` : '';
+    const prog = st.materialsProgress;
+    const docsPending = !!(st.readingMode && me.roleId && prog && prog.unread && prog.unread.length > 0);
+    const canReadyNow = me.ready || (me.readDone && !docsPending);
+    const readyHint = st.readingMode
+      ? (prog ? `本幕必读文件：${prog.read}/${prog.total} 已读${docsPending ? `（还有 ${prog.unread.length} 份未标记已读：${prog.unread.slice(0, 3).map(x => x.title).join('、')}${prog.unread.length > 3 ? ' 等' : ''}）` : '（已全部读完）'}` : '')
+      : '';
     const readyBtn = isPlaying && !phase.isVote && !phase.isReveal ? `
       <div class="section">
         <div class="row between">
           <div>
             <div class="muted small">已同意进入下一阶段：${st.readyCount}/${st.playerCount}</div>
-            <div class="small">${me.ready ? '你已同意进入下一阶段；等全员都点击后自动切换（房主可直接推进），此前仍可继续调查线索与讨论。' : (me.readDone ? '调查与讨论结束后，点击右侧按钮同意进入下一阶段；全部玩家都点击后才会切换。' : '请先完成上一步「已读完剧本」并调查线索，再申请进入下一阶段。')}</div>
+            ${readyHint ? `<div class="small ${docsPending ? 'warn-text' : 'ok-text'}" style="margin:4px 0">${esc(readyHint)}${docsPending ? ' — 请到「必读文件」页查看并标记已读' : ''}</div>` : ''}
+            <div class="small">${me.ready ? '你已同意进入下一阶段；等全员都点击后自动切换（房主可直接推进）。' : (me.readDone ? (docsPending ? '请先查看并标记完本幕必读文件，再申请进入下一阶段。' : '读完后点击右侧按钮同意进入下一阶段；全部玩家都点击后才会切换。') : '请先完成上一步「已读完剧本」，并查看本幕必读文件后再申请进入下一阶段。')}</div>
           </div>
-          <button class="btn ${me.ready ? '' : 'primary'}" data-action="ready-toggle" ${!me.readDone && !me.ready ? 'disabled' : ''} title="${!me.readDone && !me.ready ? '请先点击已读完剧本' : ''}">${me.ready ? '已申请进入下一阶段（点击取消）' : '进入下一阶段'}</button>
+          <button class="btn ${me.ready ? '' : 'primary'}" data-action="ready-toggle" ${!canReadyNow && !me.ready ? 'disabled' : ''} title="${!canReadyNow && !me.ready ? (docsPending ? '请先查看完本幕必读文件' : '请先点击已读完剧本') : ''}">${me.ready ? '已申请进入下一阶段（点击取消）' : '进入下一阶段'}</button>
         </div>
       </div>` : '';
     const hostNext = me.isHost && isPlaying && !phase.isReveal ? `
@@ -511,7 +522,7 @@
     <div class="section">
       <div class="row between">
         <div>
-          <h3 style="margin-bottom:4px">${esc(script.name)}${script.realName ? ` <span class="muted" style="font-size:14px;font-weight:400">（${esc(script.realName)}）</span>` : ''}</h3>
+          <h3 style="margin-bottom:4px">${esc(script.name)}</h3>
           <div class="muted small">${esc(phase.name)} · ${esc(phase.instructions || '')}</div>
         </div>
       </div>
@@ -571,6 +582,48 @@
           <div class="t">${esc(d.title)}</div>
         </div>`).join('')}
     </div>`;
+  }
+
+  // ---- Reading materials tab (no AP / clue system) ----
+  function renderMaterialsTab(st) {
+    const me = st.you;
+    const phase = st.phase;
+    const mats = st.materials || [];
+    const prog = st.materialsProgress;
+    if (!me.roleId) {
+      return `
+      <div class="section">
+        <h3>必读文件视图（房主/旁观）</h3>
+        <p class="muted small">当前没有扮演角色；以下为全部资料素材。玩家扮演角色后只会看到属于该角色、并随幕解锁的必读文件。</p>
+        ${mats.length ? `<div class="docs-grid">${mats.map(m => `
+          <div class="doc-card"><img src="${esc(m.image)}" alt="${esc(m.title)}" data-lightbox="${esc(m.image)}" />
+          <div class="t">${esc(m.title)}</div></div>`).join('')}</div>` : '<span class="muted">暂无资料</span>'}
+      </div>`;
+    }
+    const cur = mats.filter(m => m.isCurrent);
+    const prev = mats.filter(m => !m.isCurrent);
+    const card = (m) => `
+      <div class="doc-card material-card">
+        <img src="${esc(m.image)}" alt="${esc(m.title)}" data-lightbox="${esc(m.image)}" />
+        <div class="t">
+          <div><b>${esc(m.title)}</b></div>
+          <div class="small-gap" style="margin-top:6px">
+            ${m.read ? '<span class="chip ok">✓ 已读</span>' : `<button class="btn small primary" data-action="mark-doc-read" data-doc="${esc(m.id)}">标记已读</button>`}
+          </div>
+        </div>
+      </div>`;
+    return `
+    <div class="section">
+      <div class="row between">
+        <div>
+          <h3 style="margin-bottom:4px">本幕必读文件 · ${esc(phase.name)}</h3>
+          <div class="muted small">每位角色的必读文件不同；请按剧本中的指引查看。点击图片放大，读完后请标记「已读」。${prog ? ` 本幕进度：<b>${prog.read}/${prog.total}</b>` : ''}</div>
+        </div>
+        ${prog ? `<span class="chip ${prog.unread?.length ? 'warn' : 'ok'}">已读 ${prog.read}/${prog.total}</span>` : ''}
+      </div>
+      ${cur.length ? `<div class="docs-grid" style="margin-top:12px">${cur.map(card).join('')}</div>` : '<p class="muted small">本幕没有必读文件。</p>'}
+    </div>
+    ${prev.length ? `<details class="section"><summary><b>往幕必读文件（${prev.length}）</b></summary><div class="docs-grid" style="margin-top:10px">${prev.map(card).join('')}</div></details>` : ''}`;
   }
 
   // ---- Clues tab ----
@@ -1643,6 +1696,15 @@
       }
       case 'voice-mute-toggle': {
         await toggleVoiceMute();
+        return;
+      }
+      case 'mark-doc-read': {
+        const docId = el.dataset.doc;
+        const r = await doAction('markDocRead', { docId });
+        if (r) {
+          const prog = app.state?.materialsProgress;
+          if (prog && prog.unread && prog.unread.length === 0) toast('本幕必读文件已全部读完，可以申请进入下一阶段');
+        }
         return;
       }
       case 'mark-read': {

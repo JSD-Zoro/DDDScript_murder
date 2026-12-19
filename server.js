@@ -68,9 +68,12 @@ function loadPacks() {
         for (const area of manifest.areas || []) areas.set(area.id, area);
         const roles = new Map();
         for (const role of manifest.roles || []) roles.set(role.id, role);
+        const materials = new Map();
+        for (const m of manifest.materials || []) materials.set(m.id, m);
         manifest._clues = clues;
         manifest._areas = areas;
         manifest._roles = roles;
+        manifest._materials = materials;
         packs.set(manifest.id, manifest);
     }
 }
@@ -193,7 +196,9 @@ function publicPackMeta(pack) {
     return {
         id: pack.id, title: pack.title, subtitle: pack.subtitle, description: pack.description,
         roleCount: pack.roleCount,
-        roles: pack.roles.map(r => ({ id: r.id, name: r.name, realName: r.realName, cover: r.cover, ttsVoice: r.ttsVoice || null })),
+        readingMode: !!(pack.readingMode || (pack.materials && pack.materials.length)),
+        requireDocsRead: !!pack.requireDocsRead,
+        roles: pack.roles.map(r => ({ id: r.id, name: r.name, cover: r.cover, ttsVoice: r.ttsVoice || null })),
         phases: pack.phases.map((p, i) => ({
             index: i, id: p.id, name: p.name, shortName: p.shortName,
             isVote: !!p.isVote, isReveal: !!p.isReveal, privateChat: !!p.privateChat,
@@ -461,7 +466,7 @@ function areaNextClue(room, areaId, allowedRounds) {
     if (!area) return null;
     const nums = new Set(area.numbers);
     const candidates = pack.clues
-        .filter(c => nums.has(c.number) && allowedRounds.has(c.round))
+        .filter(c => c.area === areaId && nums.has(c.number) && allowedRounds.has(c.round))
         .sort((a, b) => a.number - b.number);
     for (const c of candidates) {
         if (!room.state.clueOwners[c.id]) return c;
@@ -502,6 +507,11 @@ function applyPhase(room, newIndex, reason) {
     for (const p of state.players) {
         p.ready = false;
         p.readDone = !!p.isAI;
+        if (p.isAI && p.roleId) {
+            const r = pack._roles.get(p.roleId);
+            const ids = r?.requiredDocs?.[phase.id] || [];
+            p.readDocs = Array.from(new Set([...(p.readDocs || []), ...ids]));
+        }
     }
     const activeRoleIds = state.players.filter(p => p.roleId).map(p => p.roleId);
     const configured = (Array.isArray(phase.speakingOrder) ? phase.speakingOrder : (Array.isArray(pack.speakingOrder) ? pack.speakingOrder : []))
@@ -529,8 +539,9 @@ function applyPhase(room, newIndex, reason) {
     if (phase.isVote) {
         state.finalVote = { open: true, votes: {}, startedAt: now() };
     }
-    if (phase.isReveal && !state.finishedAt) {
-        state.finishedAt = now();
+    if (phase.isReveal) {
+        state.status = 'finished';
+        if (!state.finishedAt) state.finishedAt = now();
     }
 
     const openNames = (phase.openAreas || []).map(id => pack._areas.get(id)?.name).filter(Boolean).join('、');
@@ -1249,7 +1260,7 @@ function sanitizeState(room, viewer, token) {
         const tasksByPhase = role.tasks || {};
         const taskPhase = ['act1', 'act2', 'act3'].includes(phase.id) ? phase.id : null;
         script = {
-            roleId: role.id, name: role.name, realName: role.realName, cover: role.cover,
+            roleId: role.id, name: role.name, cover: role.cover,
             pages, endingImage: isFinished ? role.endingImage : null,
             tasks: taskPhase ? (tasksByPhase[taskPhase] || []) : [],
         };
@@ -1393,6 +1404,43 @@ function sanitizeState(room, viewer, token) {
         allIdle: !csNow,
     };
 
+    const readingMode = !!(pack.readingMode || (pack.materials && pack.materials.length));
+    let materialsView = [];
+    let materialsProgress = null;
+    if (readingMode) {
+        const readSet = new Set(viewer.readDocs || []);
+        if (viewer.roleId) {
+            const role = pack._roles.get(viewer.roleId);
+            const reqMap = role?.requiredDocs || {};
+            const idxOf = new Map(pack.phases.map((ph, i) => [ph.id, i]));
+            for (const ph of pack.phases) {
+                if (idxOf.get(ph.id) > state.phaseIndex) continue;
+                const ids = reqMap[ph.id] || [];
+                for (const docId of ids) {
+                    const m = pack._materials?.get(docId);
+                    if (!m) continue;
+                    materialsView.push({
+                        id: m.id, title: m.title, image: m.image,
+                        phaseId: ph.id, phaseName: ph.name,
+                        isCurrent: ph.id === phase.id, read: readSet.has(m.id),
+                    });
+                }
+            }
+            const curIds = reqMap[phase.id] || [];
+            const curDocs = curIds.map(id => pack._materials?.get(id)).filter(Boolean);
+            const unread = curDocs.filter(m => !readSet.has(m.id));
+            materialsProgress = {
+                total: curDocs.length,
+                read: curDocs.length - unread.length,
+                unread: unread.map(m => ({ id: m.id, title: m.title })),
+            };
+        } else if (isHost) {
+            for (const m of pack.materials || []) {
+                materialsView.push({ id: m.id, title: m.title, image: m.image, phaseId: null, phaseName: '全部资料（房主视图）', isCurrent: false, read: false });
+            }
+        }
+    }
+
     const players = state.players.map(p => ({
         id: p.id, name: p.name, roleId: p.roleId || null,
         roleName: p.roleId ? pack._roles.get(p.roleId)?.name : null,
@@ -1422,6 +1470,7 @@ function sanitizeState(room, viewer, token) {
             roleId: viewer.roleId || null,
             roleName: viewer.roleId ? pack._roles.get(viewer.roleId)?.name : null,
             ready: !!viewer.ready, readDone: !!viewer.readDone, ap: viewer.ap || 0,
+            readDocs: Array.isArray(viewer.readDocs) ? [...viewer.readDocs] : [],
             clueIds: viewer.clueIds || [],
         },
         players,
@@ -1449,6 +1498,9 @@ function sanitizeState(room, viewer, token) {
                 details: isHost ? state.result : undefined,
             } : null,
         },
+        readingMode,
+        materials: materialsView,
+        materialsProgress,
         publicDocs: pack.docs?.public || [],
         voice: { participants: voiceList(room), joined: !!voiceRooms.get(room.code)?.has(viewer.id) },
         truthDocs: (isFinished || isHost) ? (pack.docs?.truth || []) : [],
@@ -1545,6 +1597,7 @@ function handleAction(room, player, body) {
             state.searchIndex = 0;
             state.phaseOrder = [];
             state.notes = {};
+            for (const p of state.players) p.readDocs = [];
             logEvent(room.code, 'start_game', player.id, { players: activePlayers.map(p => ({ name: p.name, roleId: p.roleId, isAI: p.isAI })) });
             applyPhase(room, 0, 'start');
             if (pack.ai?.opening) systemMessage(room, pack.ai.opening, 'dm');
@@ -1569,10 +1622,39 @@ function handleAction(room, player, body) {
             if (state.status !== 'playing') throw new Error('当前无法准备');
             if (phase.isVote || phase.isReveal) throw new Error('当前阶段不需要准备');
             if (body.ready !== false && player.roleId && !player.readDone) throw new Error('请先点击「已读完剧本」，再申请进入下一阶段');
+            if (body.ready !== false && player.roleId && pack.requireDocsRead) {
+                const role = pack._roles.get(player.roleId);
+                const reqIds = role?.requiredDocs?.[phase.id] || [];
+                const readSet = new Set(player.readDocs || []);
+                const unread = reqIds.filter(id => !readSet.has(id))
+                    .map(id => pack._materials?.get(id)?.title || id);
+                if (unread.length) {
+                    throw new Error(`本幕还有 ${unread.length} 份必读文件未标记已读：${unread.slice(0, 4).join('、')}${unread.length > 4 ? ' 等' : ''}`);
+                }
+            }
             player.ready = body.ready === false ? false : true;
             logEvent(room.code, 'ready', player.id, { ready: player.ready });
             saveRoom(room);
             maybeAutoAdvance(room.code, 'player-ready');
+            return { ok: true };
+        }
+        case 'markDocRead': {
+            if (state.status !== 'playing') throw new Error('游戏尚未开始');
+            if (!player.roleId) throw new Error('主持旁观席没有必读文件');
+            const docId = String(body.docId || '');
+            const role = pack._roles.get(player.roleId);
+            const reqByPhase = role?.requiredDocs || {};
+            const allowed = new Set();
+            pack.phases.forEach((ph, idx) => {
+                if (idx <= state.phaseIndex) for (const id of (reqByPhase[ph.id] || [])) allowed.add(id);
+            });
+            if (!allowed.has(docId)) throw new Error('这不是你当前可见的必读文件');
+            if (!Array.isArray(player.readDocs)) player.readDocs = [];
+            if (!player.readDocs.includes(docId)) {
+                player.readDocs.push(docId);
+                logEvent(room.code, 'doc_read', player.id, { docId });
+            }
+            saveRoom(room);
             return { ok: true };
         }
         case 'markScriptRead': {
