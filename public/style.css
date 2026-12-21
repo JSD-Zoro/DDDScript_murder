@@ -180,3 +180,17 @@ th { color: var(--muted); font-weight: 600; }
 .sticky-note { background: linear-gradient(160deg, #3a3222, #2c261b); border: 1px solid #5a4a2c; border-radius: 10px; padding: 12px; box-shadow: 0 4px 12px rgba(0,0,0,.25); font-size: 14px; line-height: 1.6; }
 .sticky-note .small { color: var(--muted); }
 #phase-timer { font-variant-numeric: tabular-nums; min-width: 74px; text-align: center; }
+
+/* 地点推理模式 */
+details.scene-script {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 10px 12px;
+  background: var(--panel-2);
+}
+details.scene-script > summary {
+  cursor: pointer;
+  font-size: 14px;
+}
+details.scene-script > summary::marker { color: var(--accent); }
+.area-card .chip { font-size: 12px; }

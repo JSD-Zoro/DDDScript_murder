@@ -70,10 +70,13 @@ function loadPacks() {
         for (const role of manifest.roles || []) roles.set(role.id, role);
         const materials = new Map();
         for (const m of manifest.materials || []) materials.set(m.id, m);
+        const locations = new Map();
+        for (const loc of manifest.locations || []) locations.set(loc.id, loc);
         manifest._clues = clues;
         manifest._areas = areas;
         manifest._roles = roles;
         manifest._materials = materials;
+        manifest._locations = locations;
         packs.set(manifest.id, manifest);
     }
 }
@@ -207,6 +210,9 @@ function roleTaskList(role) {
 function endingMatches(cond, result, state) {
     if (!cond) return true;
     const hasVote = !!(state.finalVote && Object.keys(state.finalVote.votes || {}).length);
+    const teamScore = Number(state.deductionScore) || 0;
+    if (cond.minScore !== undefined && teamScore < Number(cond.minScore)) return false;
+    if (cond.maxScore !== undefined && teamScore > Number(cond.maxScore)) return false;
     if (cond.accusedEquals !== undefined && result?.accused !== cond.accusedEquals) return false;
     if (cond.accusedIn && !cond.accusedIn.includes(result?.accused)) return false;
     if (cond.accusedNotEquals !== undefined && result?.accused === cond.accusedNotEquals) return false;
@@ -270,13 +276,17 @@ function buildReport(room) {
             sharedClues: shared, docsRead, clueCount: (p.clueIds || []).length,
         };
     });
-    return { ending, players: playersReport, generatedAt: now(), murdererRoleId: murderer };
+    return { ending, players: playersReport, generatedAt: now(), murdererRoleId: murderer, teamScore: Number(state.deductionScore) || 0, locationSolved: Object.keys(state.locations || {}).length, totalLocations: (pack.locations || []).length };
 }
 
 function publicPackMeta(pack) {
     return {
         id: pack.id, title: pack.title, subtitle: pack.subtitle, description: pack.description,
         roleCount: pack.roleCount,
+        mode: pack.mode || 'classic',
+        locationMode: !!pack.locationMode,
+        judgeRole: pack.judgeRole || null,
+        locationCount: (pack.locations || []).length,
         readingMode: !!(pack.readingMode || (pack.materials && pack.materials.length)),
         requireDocsRead: !!pack.requireDocsRead,
         roles: pack.roles.map(r => ({ id: r.id, name: r.name, cover: r.cover, ttsVoice: r.ttsVoice || null })),
@@ -285,8 +295,9 @@ function publicPackMeta(pack) {
             isVote: !!p.isVote, isReveal: !!p.isReveal, privateChat: !!p.privateChat,
             allowSafe: !!p.allowSafe, allowedRounds: p.allowedRounds || [],
             openAreas: p.openAreas || [],
+            locationMode: !!p.locationMode,
         })),
-        areas: pack.areas.map(a => ({ id: a.id, name: a.name, ownerRole: a.ownerRole || null })),
+        areas: pack.locationMode ? [] : pack.areas.map(a => ({ id: a.id, name: a.name, ownerRole: a.ownerRole || null })),
         publicDocs: pack.docs?.public || [],
         ai: { opening: pack.ai?.opening || '', dmVoice: pack.ai?.dmVoice || 'zh-CN-XiaoyiNeural' },
     };
@@ -465,6 +476,11 @@ function createRoomState(code, packId, hostName, opts = {}) {
         speakerIndex: 0,
         searchIndex: 0,
         phaseOrder: [],
+        locations: {},          // locationId -> { id, name, scene, at, by, phaseId }
+        deductionScore: 0,
+        scoreLog: [],
+        locationGuesses: [],
+        locationHistory: [],    // solved location order
         notes: {},
         timer: null,
         board: { timeline: [], relations: [], notes: [] },
@@ -591,7 +607,7 @@ function applyPhase(room, newIndex, reason) {
     state.searchIndex = 0;
     for (const p of state.players) {
         p.ready = false;
-        p.readDone = !!p.isAI;
+        p.readDone = !!p.isAI || !!phase.locationMode;
         if (p.isAI && p.roleId) {
             const r = pack._roles.get(p.roleId);
             const ids = r?.requiredDocs?.[phase.id] || [];
@@ -639,6 +655,11 @@ function applyPhase(room, newIndex, reason) {
     const parts = [`【AI 主持 · ${phase.name}】`, phase.instructions || ''];
     if (phase.apGrant) parts.push(`每人获得 ${phase.apGrant} 点 AP。`);
     if (openNames) parts.push(` 开放区域：${openNames}。`);
+    if (phase.locationMode) {
+        const stats = locationPhaseStats(room, phase);
+        const need = stats.requireIds.length ? `${stats.requireIds.length} 个关键地点` : (stats.requireCount ? `至少 ${stats.requireCount} 个地点` : '若干地点');
+        parts.push(`本幕为地点推理调查：四名玩家统一行动，在「调查」页提出下一个调查地点；推理正确得分并解锁场景剧本与线索。本幕需完成 ${need}。`);
+    }
     if (phase.isVote) parts.push('请在“投票”页提交你的最终指认。');
     systemMessage(room, parts.join(' '), 'dm');
     logEvent(room.code, 'phase', reason || 'system', { phase: phase.id, index: newIndex });
@@ -695,7 +716,107 @@ function doInvestigate(room, player, areaId, opts = {}) {
     return { clue, area };
 }
 
-// ---- AI players (LLM agents with rule-based fallback) ----
+// ---------------------------------------------------------------------------
+// PVE / 地点推理模式（一座城一类剧本）
+// 四名玩家共同行动：提出一个调查地点，推理正确则解锁该地点的场景剧本与线索。
+// ---------------------------------------------------------------------------
+function normalizeLocText(s) {
+    return String(s || '')
+        .toLowerCase()
+        .replace(/[\s　]+/g, '')
+        .replace(/[，。！？、；：,.!?;:·—…\-_“”‘’"'（）()《》〈〉【】\[\]·]/g, '');
+}
+function locationPhaseIds(phase) {
+    return Array.isArray(phase?.locationIds) ? phase.locationIds
+        : (Array.isArray(phase?.locations) ? phase.locations : []);
+}
+function locationPhaseStats(room, phase) {
+    const pack = packs.get(room.pack_id);
+    const state = room.state;
+    const ids = locationPhaseIds(phase);
+    const solvedInPhase = ids.filter(id => !!state.locations?.[id]);
+    const requireIds = Array.isArray(phase?.requireLocationIds) ? phase.requireLocationIds : [];
+    const requireCount = Math.max(0, Number(phase?.requireSolvedCount) || 0);
+    const solvedCount = Object.keys(state.locations || {}).length;
+    let complete = true;
+    if (requireIds.length) complete = requireIds.every(id => !!state.locations?.[id]);
+    else if (requireCount > 0) complete = solvedInPhase.length >= requireCount;
+    return {
+        ids, solvedInPhase, solvedCount,
+        requireIds, requireCount,
+        totalLocations: (pack.locations || []).length,
+        complete,
+    };
+}
+function locationPhaseComplete(room, phase) {
+    return locationPhaseStats(room, phase).complete;
+}
+function matchLocationByText(room, phase, text) {
+    const pack = packs.get(room.pack_id);
+    const state = room.state;
+    const q = normalizeLocText(text);
+    if (!q) return null;
+    const poolIds = locationPhaseIds(phase);
+    const pool = poolIds.length ? poolIds.map(id => pack._locations?.get(id)).filter(Boolean) : (pack.locations || []);
+    let best = null;
+    let bestLen = 0;
+    for (const loc of pool) {
+        if (state.locations?.[loc.id]) continue;
+        const names = [loc.name, ...(Array.isArray(loc.aliases) ? loc.aliases : [])]
+            .map(normalizeLocText).filter(x => x.length >= 2);
+        for (const name of names) {
+            if (q === name || q.includes(name)) {
+                if (name.length > bestLen) { best = loc; bestLen = name.length; }
+            }
+        }
+    }
+    return best;
+}
+function locationMissingPrereqs(room, loc) {
+    const state = room.state;
+    const req = Array.isArray(loc.requires) ? loc.requires : [];
+    return req.filter(id => !state.locations?.[id]);
+}
+function solveLocation(room, loc, byPlayer, source = 'player') {
+    const pack = packs.get(room.pack_id);
+    const state = room.state;
+    if (!loc) throw new Error('无效的调查地点');
+    if (state.locations?.[loc.id]) throw new Error('这个地点已经调查过了');
+    const phase = getPhase(room);
+    state.locations = state.locations || {};
+    state.locations[loc.id] = {
+        id: loc.id, name: loc.name, scene: loc.scene || null,
+        at: now(), by: byPlayer?.id || null, phaseId: phase.id,
+    };
+    state.locationHistory = Array.isArray(state.locationHistory) ? state.locationHistory : [];
+    state.locationHistory.push(loc.id);
+    state.deductionScore = (Number(state.deductionScore) || 0) + 1;
+    state.scoreLog = Array.isArray(state.scoreLog) ? state.scoreLog : [];
+    state.scoreLog.push({
+        id: newId(), delta: 1, type: 'solve',
+        reason: `推理并调查了「${loc.name}」`,
+        by: byPlayer?.id || null, byName: byPlayer?.name || '法官',
+        at: now(),
+    });
+    const clueIds = Array.isArray(loc.clueIds) ? loc.clueIds : (Array.isArray(loc.clues) ? loc.clues : []);
+    const got = [];
+    for (const cid of clueIds) {
+        const c = clueDef(room, cid);
+        if (!c) continue;
+        if (!state.clueOwners[cid]) assignClue(room, cid, 'public', byPlayer?.id || null);
+        got.push(`${cid}「${c.title || ''}」`);
+    }
+    const roleHint = loc.scripts ? '各自在「剧本」页查看本场景属于你的场景剧本，再把各自看到的细节拿出来交流。' : '';
+    const parts = [`【调查成功】${byPlayer?.name ? byPlayer.name + ' 提出' : '法官确认'}前往「${loc.name}」，团队调查得分 +1。`];
+    if (got.length) parts.push(`获得线索：${got.join('、')}。`);
+    else parts.push('这个地点没有新的线索，但你们确认了接下来该追查的方向。');
+    if (roleHint) parts.push(roleHint);
+    addMessage(room, { senderId: 'system', senderName: 'DM', kind: 'system', text: parts.join(' ') });
+    logEvent(room.code, 'solve_location', byPlayer?.id || 'host', { locationId: loc.id, name: loc.name, clues: clueIds, score: state.deductionScore, source });
+    return state.locations[loc.id];
+}
+
+
 const pendingTimers = new Map();
 const aiLastCallAt = new Map();
 function setRoomTimer(roomCode, key, fn, delay) {
@@ -737,11 +858,92 @@ function scheduleAiReactions(roomCode, senderId, text) {
     }
 }
 
+async function locationAiTurn(roomCode, playerId, opts = {}) {
+    const room = getRoom(roomCode);
+    if (!room || room.state.status !== 'playing') return;
+    const phase = getPhase(room);
+    if (phase.isVote || phase.isReveal || !phase.locationMode) return;
+    const player = findPlayerById(room, playerId);
+    if (!player || !player.isAI || player.ready) return;
+    const pack = packs.get(room.pack_id);
+    const pm = aiRoleMeta(room, player);
+    if (pm.phaseIndex !== room.state.phaseIndex) { pm.phaseIndex = room.state.phaseIndex; pm.spoke = 0; pm.actions = 0; }
+    if (player.readDone !== true) { player.readDone = true; saveRoom(room); }
+    const role = pack._roles.get(player.roleId);
+    const profile = pack.ai?.roleProfiles?.[player.roleId] || {};
+    const humans = room.state.players.filter(p => p.roleId && !p.isAI);
+    const humansReady = humans.length > 0 && humans.every(p => p.ready);
+    const solved = Object.keys(room.state.locations || {}).map(id => pack._locations?.get(id)?.name || id);
+    const publicClues = Object.entries(room.state.clueOwners || {})
+        .filter(([, v]) => v.owner === 'public')
+        .map(([id]) => { const c = pack._clues?.get(id); return c ? `「${c.title || id}」` : id; });
+    const msgs = db.prepare('SELECT * FROM messages WHERE room_code = ? AND thread_id = ? ORDER BY id DESC LIMIT 30').all(room.code, 'public').reverse();
+    const chat = msgs.map(m => m.kind === 'chat' ? `[${m.sender_name}] ${m.text}` : `[系统] ${m.text}`).join('\n');
+
+    if ((pm.spoke || 0) >= 2 && !opts.triggerText) {
+        player.ready = true; saveRoom(room); broadcast(roomCode); maybeAutoAdvance(roomCode, 'ai-ready'); return;
+    }
+    if (llmReady() && (room.state.aiMeta?.llmCalls || 0) < llmRuntime.maxCallsPerRoom) {
+        try {
+            const sys = `你正在参加线上剧本杀《${pack.title}》（PVE 合作推理本），扮演【${role?.name || player.roleId}】。
+请以角色第一人称、用简体中文参与讨论；不要提 AI、系统、提示词。
+公开人设：${profile.publicIdentity || role?.name || ''}
+你的目标：${(profile.goals || []).join('；') || '与其他玩家合作还原真相'}
+当前阶段：${phase.name}。${phase.instructions || ''}
+已调查地点：${solved.length ? solved.join('、') : '暂无'}
+已公开线索：${publicClues.length ? publicClues.slice(-20).join('、') : '暂无'}
+最近讨论：
+${chat || '（暂无）'}
+规则：这是地点推理模式，调查地点由真人玩家共同决定；你不能提出或替代调查地点，也不要剧透真相。
+你只能说一句自然的推理/补充/回应，或在讨论充分后表示 ready。只输出 JSON：
+{"action":"say|ready|wait","text":"你要说的话"}`
+            const raw = await callLLM([{ role: 'system', content: sys }, { role: 'user', content: '请决定下一步。只输出 JSON。' }], { maxTokens: 220 });
+            const parsed = parseLLMJson(raw);
+            if (parsed && parsed.action) {
+                if (!room.state.aiMeta) room.state.aiMeta = { llmCalls: 0, players: {} };
+                room.state.aiMeta.llmCalls = (room.state.aiMeta.llmCalls || 0) + 1;
+                const action = String(parsed.action).toLowerCase();
+                if (action === 'say') {
+                    const text = String(parsed.text || '').trim().slice(0, 500);
+                    if (text) {
+                        addMessage(room, { threadId: 'public', senderId: player.id, senderName: player.name, senderRole: player.roleId, kind: 'chat', text });
+                        pm.spoke = (pm.spoke || 0) + 1;
+                    }
+                } else if (action === 'ready' && (humansReady || (pm.spoke || 0) >= 1)) {
+                    player.ready = true;
+                }
+                logEvent(room.code, 'ai_llm', player.id, { action, locationMode: true, thought: parsed.thought || '', raw: String(raw).slice(0, 400) });
+                saveRoom(room); broadcast(roomCode);
+                if (player.ready) { maybeAutoAdvance(roomCode, 'ai-ready'); return; }
+                setRoomTimer(roomCode, `ai-turn-${player.id}`, () => locationAiTurn(roomCode, player.id, { reason: 'periodic' }), aiDelay(9000));
+                return;
+            }
+        } catch (e) {
+            console.warn('[ai-location]', e.message);
+        }
+    }
+    // 规则兜底：说一句，然后 ready
+    if (!pm.spoke) {
+        pm.spoke = 1;
+        const lines = [
+            `我是${role?.name || ''}。目前我们确认了${solved[solved.length - 1] || '一些地点'}，我先把手里的线索和大家对一对。`,
+            `从已经公开的线索看，下一步的调查地点应该还能再缩小范围，大家把各自剧本里的细节说出来吧。`,
+        ];
+        addMessage(room, { threadId: 'public', senderId: player.id, senderName: player.name, senderRole: player.roleId, kind: 'chat', text: lines[crypto.randomInt(lines.length)] });
+        saveRoom(room); broadcast(roomCode);
+        setRoomTimer(roomCode, `ai-turn-${player.id}`, () => locationAiTurn(roomCode, player.id, { reason: 'periodic' }), aiDelay(4000));
+        return;
+    }
+    player.ready = true; saveRoom(room); broadcast(roomCode); maybeAutoAdvance(roomCode, 'ai-ready');
+}
+
 async function aiTakeTurn(roomCode, playerId, opts = {}) {
     const room = getRoom(roomCode);
     if (!room || room.state.status !== 'playing') return;
     const phase = getPhase(room);
     if (phase.isVote || phase.isReveal) return;
+    const packCheck = packs.get(room.pack_id);
+    if (packCheck?.locationMode) return locationAiTurn(roomCode, playerId, opts);
     const player = findPlayerById(room, playerId);
     if (!player || !player.isAI || player.ready) return;
     const meta = aiMetaOf(room);
@@ -982,6 +1184,7 @@ function fallbackAiTurn(roomCode, playerId) {
     const player = findPlayerById(room, playerId);
     if (!player || !player.isAI || player.ready) return;
     const pack = packs.get(room.pack_id);
+    if (pack.locationMode) return locationAiTurn(roomCode, playerId);
     const pm = aiRoleMeta(room, player);
     if (pm.phaseIndex !== room.state.phaseIndex) {
         pm.phaseIndex = room.state.phaseIndex;
@@ -1361,7 +1564,7 @@ function sanitizeState(room, viewer, token) {
 
     // clue helpers
     const clueOut = (clue) => ({
-        id: clue.id, number: clue.number, round: clue.round, area: clue.area,
+        id: clue.id, number: clue.number, round: clue.round, type: clue.type || null, area: clue.area,
         title: clue.title, image: clue.image,
     });
     const myClues = [];
@@ -1380,7 +1583,7 @@ function sanitizeState(room, viewer, token) {
 
     // areas status
     const allowedRounds = allowedRoundsForPhase(pack, phase);
-    const areas = pack.areas.map(a => {
+    const areas = pack.locationMode ? [] : pack.areas.map(a => {
         const ownedBy = a.ownerRole ? state.players.find(p => p.roleId === a.ownerRole) : null;
         const clueTotal = state.clues ? 0 : 0;
         const remainingRounds = {};
@@ -1558,6 +1761,74 @@ function sanitizeState(room, viewer, token) {
         clueCount: isHost ? (p.clueIds?.length || 0) : undefined,
     }));
 
+    // ---- 地点推理模式视图 ----
+    let locationView = null;
+    if (pack.locationMode) {
+        const stats = locationPhaseStats(room, phase);
+        const solvedIds = Object.keys(state.locations || {});
+        const hist = Array.isArray(state.locationHistory) && state.locationHistory.length
+            ? state.locationHistory
+            : [...solvedIds].sort((a, b) => (state.locations[a]?.at || 0) - (state.locations[b]?.at || 0));
+        const solvedList = hist.filter(id => state.locations?.[id]).map(id => {
+            const rec = state.locations[id];
+            const loc = pack._locations?.get(id);
+            const clues = (loc?.clueIds || loc?.clues || []).map(cid => clueDef(room, cid)).filter(Boolean);
+            return {
+                id, name: rec.name || loc?.name || id, scene: rec.scene || loc?.scene || null,
+                at: rec.at, by: rec.by, phaseId: rec.phaseId || null,
+                clues: clues.map(c => ({ id: c.id, title: c.title, type: c.type || c.round || '线索' })),
+                hasScripts: !!(loc?.scripts && viewer.roleId && (loc.scripts[viewer.roleId] || []).length),
+            };
+        });
+        const sceneScripts = [];
+        if (viewer.roleId) {
+            for (const item of solvedList) {
+                const loc = pack._locations?.get(item.id);
+                const imgs = loc?.scripts?.[viewer.roleId];
+                if (Array.isArray(imgs) && imgs.length) {
+                    sceneScripts.push({
+                        locationId: item.id, title: `${item.name} · 你的场景剧本`,
+                        images: imgs, solvedAt: item.at,
+                        read: (viewer.readScenes || []).includes(item.id),
+                    });
+                }
+            }
+        }
+        locationView = {
+            score: Number(state.deductionScore) || 0,
+            solvedCount: solvedIds.length,
+            totalLocations: (pack.locations || []).length,
+            phaseSolved: stats.solvedInPhase.length,
+            phaseTotal: stats.ids.length,
+            phaseComplete: stats.complete,
+            requireSolvedCount: stats.requireCount,
+            requireLocationCount: stats.requireIds.length,
+            solved: solvedList,
+            sceneScripts,
+            canPropose: state.status === 'playing' && !phase.isVote && !phase.isReveal && !!viewer.roleId,
+            myPending: (state.locationGuesses || [])
+                .filter(g => g.playerId === viewer.id && g.status === 'pending')
+                .map(g => ({ id: g.id, text: g.text, at: g.at })),
+            recentGuesses: (state.locationGuesses || []).slice(-12).map(g => ({
+                id: g.id, playerName: g.playerName, text: g.text, status: g.status, at: g.at,
+            })),
+        };
+        if (isHost) {
+            locationView.all = (pack.locations || []).map(l => ({
+                id: l.id, name: l.name, scene: l.scene || null,
+                phaseId: l.phaseId || null,
+                aliases: l.aliases || [], requires: l.requires || [],
+                clueIds: l.clueIds || l.clues || [],
+                hasScripts: !!l.scripts && Object.values(l.scripts).some(x => Array.isArray(x) && x.length),
+                solved: !!state.locations?.[l.id],
+                solvedAt: state.locations?.[l.id]?.at || null,
+            }));
+            locationView.pending = (state.locationGuesses || []).filter(g => g.status === 'pending');
+            locationView.scoreLog = (state.scoreLog || []).slice(-80);
+            locationView.phaseIds = stats.ids;
+        }
+    }
+
     const out = {
         code: room.code,
         pack: publicPackMeta(pack),
@@ -1571,6 +1842,7 @@ function sanitizeState(room, viewer, token) {
             instructions: phase.instructions || '',
             isVote: !!phase.isVote, isReveal: !!phase.isReveal,
             privateChat: !!phase.privateChat, allowSafe: !!phase.allowSafe,
+            locationMode: !!phase.locationMode,
             allowedRounds: phase.allowedRounds || [], openAreas: phase.openAreas || [],
         },
         you: {
@@ -1579,9 +1851,12 @@ function sanitizeState(room, viewer, token) {
             roleName: viewer.roleId ? pack._roles.get(viewer.roleId)?.name : null,
             ready: !!viewer.ready, readDone: !!viewer.readDone, ap: viewer.ap || 0,
             readDocs: Array.isArray(viewer.readDocs) ? [...viewer.readDocs] : [],
+            readScenes: Array.isArray(viewer.readScenes) ? [...viewer.readScenes] : [],
             clueIds: viewer.clueIds || [],
         },
         players,
+        locationMode: !!pack.locationMode,
+        location: locationView,
         script,
         myNote: (state.notes && state.notes[viewer.id]) || '',
         myFlagged,
@@ -1623,7 +1898,7 @@ function sanitizeState(room, viewer, token) {
         playerCount: state.players.filter(p => p.roleId).length,
         hostData: isHost ? {
             clueOwners: ownersFull,
-            areaStacks: pack.areas.map(a => ({
+            areaStacks: pack.locationMode ? [] : pack.areas.map(a => ({
                 id: a.id, name: a.name,
                 clues: pack.clues.filter(c => c.area === a.id).sort((x, y) => x.number - y.number)
                     .map(c => ({ id: c.id, round: c.round, title: c.title, owner: state.clueOwners[c.id]?.owner || null })),
@@ -1919,12 +2194,17 @@ function handleAction(room, player, body) {
             state.speakerIndex = 0;
             state.searchIndex = 0;
             state.phaseOrder = [];
+            state.locations = {};
+            state.deductionScore = 0;
+            state.scoreLog = [];
+            state.locationGuesses = [];
+            state.locationHistory = [];
             state.notes = {};
             state.timer = null;
             state.board = { timeline: [], relations: [], notes: [] };
             state.taskDone = {};
             state.hints = [];
-            for (const p of state.players) { p.readDocs = []; p.flaggedIds = []; }
+            for (const p of state.players) { p.readDocs = []; p.readScenes = []; p.flaggedIds = []; }
             logEvent(room.code, 'start_game', player.id, { players: activePlayers.map(p => ({ name: p.name, roleId: p.roleId, isAI: p.isAI })) });
             applyPhase(room, 0, 'start');
             if (pack.ai?.opening) systemMessage(room, pack.ai.opening, 'dm');
@@ -1948,6 +2228,11 @@ function handleAction(room, player, body) {
         case 'readyPhase': {
             if (state.status !== 'playing') throw new Error('当前无法准备');
             if (phase.isVote || phase.isReveal) throw new Error('当前阶段不需要准备');
+            if (body.ready !== false && phase.locationMode && player.roleId && !locationPhaseComplete(room, phase)) {
+                const stats = locationPhaseStats(room, phase);
+                const need = stats.requireIds.length ? `${stats.requireIds.length} 个关键地点` : `${stats.requireCount} 个地点`;
+                throw new Error(`本幕还需完成${need}的调查（当前 ${stats.solvedInPhase.length}/${stats.ids.length}），请继续在「调查」页推理地点`);
+            }
             if (body.ready !== false && player.roleId && !player.readDone) throw new Error('请先点击「已读完剧本」，再申请进入下一阶段');
             if (body.ready !== false && player.roleId && pack.requireDocsRead) {
                 const role = pack._roles.get(player.roleId);
@@ -2023,6 +2308,118 @@ function handleAction(room, player, body) {
             logEvent(room.code, 'pass_search', player.id, { roleId: cs.roleId });
             saveRoom(room);
             scheduleSearchTurnAi(room.code);
+            return { ok: true };
+        }
+        case 'markSceneRead': {
+            if (state.status === 'lobby') throw new Error('游戏尚未开始');
+            if (!player.roleId) throw new Error('主持旁观席无需阅读场景剧本');
+            const locId = String(body.locationId || '');
+            if (!state.locations?.[locId]) throw new Error('该地点的场景剧本尚未解锁');
+            if (!Array.isArray(player.readScenes)) player.readScenes = [];
+            if (!player.readScenes.includes(locId)) {
+                player.readScenes.push(locId);
+                logEvent(room.code, 'scene_read', player.id, { locationId: locId });
+            }
+            saveRoom(room);
+            return { ok: true };
+        }
+        case 'submitLocation': {
+            if (state.status !== 'playing') throw new Error('游戏尚未开始');
+            if (phase.isVote || phase.isReveal) throw new Error('当前阶段无法调查地点');
+            if (!phase.locationMode) throw new Error('当前阶段不是地点调查阶段');
+            if (!player.roleId) throw new Error('主持/旁观席不参与地点推理');
+            const text = String(body.text || '').trim().slice(0, 60);
+            if (!text) throw new Error('请填写你们要调查的地点');
+            const loc = matchLocationByText(room, phase, text);
+            if (!loc) {
+                state.locationGuesses = Array.isArray(state.locationGuesses) ? state.locationGuesses : [];
+                const guess = {
+                    id: newId(), playerId: player.id, playerName: player.name, text,
+                    at: now(), status: 'pending', phaseId: phase.id,
+                };
+                state.locationGuesses.push(guess);
+                addMessage(room, {
+                    senderId: 'system', senderName: 'DM', kind: 'system',
+                    text: `【调查提议】${player.name} 提出前往「${text}」。没有直接匹配到已知地点，等待法官确认。`,
+                });
+                logEvent(room.code, 'location_guess', player.id, { text, matched: null });
+                saveRoom(room);
+                return { ok: true, pending: true, guessId: guess.id };
+            }
+            const missing = locationMissingPrereqs(room, loc);
+            if (missing.length) {
+                const names = missing.map(id => pack._locations?.get(id)?.name || id).join('、');
+                addMessage(room, {
+                    senderId: 'system', senderName: 'DM', kind: 'system',
+                    text: `【调查提议】${player.name} 提出前往「${text}」。以目前的线索还无法确定这个地点，请先调查「${names}」并梳理相关线索。`,
+                });
+                saveRoom(room);
+                return { ok: true, blocked: true };
+            }
+            const rec = solveLocation(room, loc, player, 'player');
+            saveRoom(room);
+            return { ok: true, location: rec };
+        }
+        case 'hostSolveLocation': {
+            needHost();
+            if (state.status === 'lobby') throw new Error('游戏尚未开始');
+            const locId = String(body.locationId || '');
+            const loc = pack._locations?.get(locId);
+            if (!loc) throw new Error('无效的调查地点');
+            const rec = solveLocation(room, loc, player, 'host');
+            const pending = (state.locationGuesses || []).find(g => g.status === 'pending' && normalizeLocText(g.text) && normalizeLocText(g.text) === normalizeLocText(loc.name));
+            if (pending) pending.status = 'correct';
+            saveRoom(room);
+            return { ok: true, location: rec };
+        }
+        case 'judgeGuess': {
+            needHost();
+            if (state.status !== 'playing') throw new Error('游戏尚未开始');
+            const guessId = String(body.guessId || '');
+            const guess = (state.locationGuesses || []).find(g => g.id === guessId);
+            if (!guess) throw new Error('找不到这条调查提议');
+            if (guess.status !== 'pending') throw new Error('这条提议已经处理过了');
+            if (body.correct) {
+                const loc = body.locationId ? pack._locations?.get(body.locationId) : matchLocationByText(room, phase, guess.text);
+                if (!loc) throw new Error('请选择要解锁的调查地点');
+                guess.status = 'correct';
+                guess.matchedLocationId = loc.id;
+                const rec = solveLocation(room, loc, findPlayerById(room, guess.playerId), 'judge');
+                saveRoom(room);
+                return { ok: true, location: rec };
+            }
+            guess.status = 'wrong';
+            state.deductionScore = (Number(state.deductionScore) || 0) - 1;
+            state.scoreLog = Array.isArray(state.scoreLog) ? state.scoreLog : [];
+            state.scoreLog.push({
+                id: newId(), delta: -1, type: 'wrong', reason: `无效调查：${guess.text}`,
+                by: guess.playerId, byName: guess.playerName, at: now(),
+            });
+            addMessage(room, {
+                senderId: 'system', senderName: 'DM', kind: 'system',
+                text: `【调查失败】法官判定「${guess.text}」不是当前线索能支持的有效调查对象，团队调查得分 -1。`,
+            });
+            logEvent(room.code, 'judge_guess', player.id, { guessId, correct: false, text: guess.text });
+            saveRoom(room);
+            return { ok: true };
+        }
+        case 'adjustDeductionScore': {
+            needHost();
+            const delta = Math.max(-50, Math.min(50, Number(body.delta) || 0));
+            if (!delta) throw new Error('请填写要调整的分数');
+            state.deductionScore = (Number(state.deductionScore) || 0) + delta;
+            state.scoreLog = Array.isArray(state.scoreLog) ? state.scoreLog : [];
+            state.scoreLog.push({
+                id: newId(), delta, type: 'adjust',
+                reason: String(body.reason || '').slice(0, 120) || '法官手动调整',
+                by: player.id, byName: player.name, at: now(),
+            });
+            addMessage(room, {
+                senderId: 'system', senderName: 'DM', kind: 'system',
+                text: `【得分调整】法官将团队调查得分调整为 ${state.deductionScore} 分。`,
+            });
+            logEvent(room.code, 'adjust_score', player.id, { delta, reason: body.reason || '' });
+            saveRoom(room);
             return { ok: true };
         }
         case 'shareClue': {

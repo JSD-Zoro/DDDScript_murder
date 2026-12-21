@@ -19,6 +19,14 @@
 - 最终暗投 + 公开投票 + 有效暗投票合并计票，解锁结局页与真相手册。
 - 主持台：玩家状态、线索堆、发线索、DM 资料（组织者手册/真相/角色本）、导出整局 JSON 记录。
 
+### 地点推理模式（PVE · v7）
+- 适用于 4 名玩家 + 1 名法官的 PVE 推理还原本：法官不给出搜索地址，玩家根据已知线索在「调查」页提交下一个调查地点（可输入地点、人物或场所名）。
+- 推理正确：团队调查得分 +1，解锁该地点四名角色各自的场景剧本与公共线索；条件不足会提示先调查前置地点；没有直接匹配的提议进入法官确认区。
+- 法官（房主）：可在「调查」页直接解锁任意地点、把待确认提议判为正确或错误（判错 -1）、手动调整团队得分，并查看全部地点与线索总览。
+- 线索分为物品 / 环境两类；环境线索离开场景后收回但仍可回看，物品线索由团队共同持有。
+- 小剧场（集结 / 入夜 / 犹豫 / 终章）以逐页必读台词的形式出现在「小剧场」页，按角色区分。
+- 结局按团队调查得分判定（`endings[].condition` 支持 `minScore` / `maxScore`）；AI 补位在地点推理模式下只参与讨论和准备，不替真人提出调查地点。
+
 ### 主持与推理辅助（v6）
 - **房主补位**：大厅可由房主接管 AI/空缺席位；游戏中也可在主持台把某位真人玩家转为 AI 自动补位，或由房主接管 AI 角色（继承其线索、AP、已读文件与标记）。
 - **阶段计时**：每幕按 `phases[].durationSeconds` 自动初始化倒计时，所有玩家顶部实时可见；房主可自定义分钟数、暂停/继续、+1/+5/+10 分钟延时与清除，时间到会提示全体。
@@ -90,6 +98,7 @@ packs/<packId>/
 - `scoring`: 评分规则，如 `{correctVote, validSpecialVote, taskEach, shareClue, docRead, max}`
 - `endings[]`: 多结局配置，`{id,title,text,image?,condition}`；`condition` 支持 `accusedEquals/accusedNotEquals/accusedIn/voteTie/noVote`
 - `ai`: `opening/dmVoice/murdererRoleId/roleProfiles`
+- 地点推理模式扩展：`mode: "pve"`、`locationMode: true`、`locations[]`（`id/name/phaseId/scene/aliases/clueIds/requires/scripts{roleId:[urls]}`）、`phases[].locationIds/requireSolvedCount/requireLocationIds`、`clues[].type`（物品/环境）。
 
 ## 说明与限制
 

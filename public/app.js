@@ -416,11 +416,14 @@
     const isFinished = st.status === 'finished';
     const readingMode = !!st.readingMode;
     const unreadDocs = st.materialsProgress?.unread?.length || 0;
+    const loc = st.location;
     const tabs = [
       { id: 'script', label: '剧本' },
-      readingMode
+      ...(st.locationMode ? [{ id: 'investigate', label: '调查', badge: loc && loc.phaseTotal ? `${loc.phaseSolved}/${loc.phaseTotal}` : null }] : []),
+      readingMode && !st.locationMode
         ? { id: 'materials', label: '必读文件', badge: unreadDocs > 0 ? unreadDocs : null }
-        : { id: 'clues', label: '线索', badge: me.ap > 0 ? `AP ${me.ap}` : null },
+        : { id: 'clues', label: '线索', badge: !st.locationMode && me.ap > 0 ? `AP ${me.ap}` : null },
+      ...(st.locationMode ? [{ id: 'materials', label: '小剧场', badge: unreadDocs > 0 ? unreadDocs : null, hidden: !readingMode }] : []),
       { id: 'chat', label: '讨论' },
       { id: 'board', label: '白板' },
       { id: 'private', label: '私聊' },
@@ -445,6 +448,7 @@
         <span class="chip accent">${esc(phase.name)}</span>
         ${me.roleName ? `<span class="chip">你的角色：${esc(me.roleName)}</span>` : `<span class="chip">主持/旁观</span>`}
         ${me.roleId && !readingMode ? `<span class="chip ${me.ap > 0 ? 'ok' : 'warn'}">AP ${me.ap}</span>` : ''}
+        ${st.locationMode && st.location ? `<span class="chip accent">调查得分 ${st.location.score}</span>` : ''}
         <span id="phase-timer" class="chip ok" style="display:none"></span>
         ${app.voice.joined ? `<span class="chip ok">🔊 语音中${app.voice.muted ? '（静音）' : ''}</span>` : ''}
         <button class="btn small ghost" data-action="leave-room">退出</button>
@@ -462,6 +466,7 @@
   function renderTab(st) {
     switch (app.tab) {
       case 'script': return renderScriptTab(st);
+      case 'investigate': return renderInvestigateTab(st);
       case 'clues': return renderCluesTab(st);
       case 'materials': return renderMaterialsTab(st);
       case 'chat': return renderChatTab(st);
@@ -531,7 +536,9 @@
       <div class="section">
         <div class="row between">
           <div>
-            <div class="small">${me.readDone ? '✅ 已读完本幕剧本，线索调查已开放；可前往「线索」页调查。' : '请先阅读本幕剧本（看到“先不要翻开下一页”）。读完后点击右侧按钮，才会开放你的线索调查。'}</div>
+            <div class="small">${me.readDone
+              ? (st.locationMode ? '✅ 已读完本幕剧本；请前往「调查」页与队友推理并调查地点。' : '✅ 已读完本幕剧本，线索调查已开放；可前往「线索」页调查。')
+              : (st.locationMode ? '请先阅读本幕内容（初始剧本 / 小剧场台词），读完后点击右侧按钮。' : '请先阅读本幕剧本（看到“先不要翻开下一页”）。读完后点击右侧按钮，才会开放你的线索调查。')}</div>
           </div>
           ${me.readDone ? '<span class="chip ok">已读完剧本</span>' : '<button class="btn primary" data-action="mark-read">已读完剧本</button>'}
         </div>
@@ -539,8 +546,8 @@
     const prog = st.materialsProgress;
     const docsPending = !!(st.readingMode && me.roleId && prog && prog.unread && prog.unread.length > 0);
     const canReadyNow = me.ready || (me.readDone && !docsPending);
-    const readyHint = st.readingMode
-      ? (prog ? `本幕必读文件：${prog.read}/${prog.total} 已读${docsPending ? `（还有 ${prog.unread.length} 份未标记已读：${prog.unread.slice(0, 3).map(x => x.title).join('、')}${prog.unread.length > 3 ? ' 等' : ''}）` : '（已全部读完）'}` : '')
+    const readyHint = (st.readingMode && prog && prog.total > 0)
+      ? `本幕必读文件：${prog.read}/${prog.total} 已读${docsPending ? `（还有 ${prog.unread.length} 份未标记已读：${prog.unread.slice(0, 3).map(x => x.title).join('、')}${prog.unread.length > 3 ? ' 等' : ''}）` : '（已全部读完）'}`
       : '';
     const readyBtn = isPlaying && !phase.isVote && !phase.isReveal ? `
       <div class="section">
@@ -548,7 +555,7 @@
           <div>
             <div class="muted small">已同意进入下一阶段：${st.readyCount}/${st.playerCount}</div>
             ${readyHint ? `<div class="small ${docsPending ? 'warn-text' : 'ok-text'}" style="margin:4px 0">${esc(readyHint)}${docsPending ? ' — 请到「必读文件」页查看并标记已读' : ''}</div>` : ''}
-            <div class="small">${me.ready ? '你已同意进入下一阶段；等全员都点击后自动切换（房主可直接推进）。' : (me.readDone ? (docsPending ? '请先查看并标记完本幕必读文件，再申请进入下一阶段。' : '读完后点击右侧按钮同意进入下一阶段；全部玩家都点击后才会切换。') : '请先完成上一步「已读完剧本」，并查看本幕必读文件后再申请进入下一阶段。')}</div>
+            <div class="small">${me.ready ? '你已同意进入下一阶段；等全员都点击后自动切换（房主可直接推进）。' : (st.locationMode && st.location && !st.location.phaseComplete ? '本幕还有关键地点未完成调查，请先前往「调查」页继续推理。' : (me.readDone ? (docsPending ? '请先查看并标记完本幕必读文件，再申请进入下一阶段。' : '读完后点击右侧按钮同意进入下一阶段；全部玩家都点击后才会切换。') : '请先完成上一步「已读完剧本」，并查看本幕必读文件后再申请进入下一阶段。'))}</div>
           </div>
           <button class="btn ${me.ready ? '' : 'primary'}" data-action="ready-toggle" ${!canReadyNow && !me.ready ? 'disabled' : ''} title="${!canReadyNow && !me.ready ? (docsPending ? '请先查看完本幕必读文件' : '请先点击已读完剧本') : ''}">${me.ready ? '已申请进入下一阶段（点击取消）' : '进入下一阶段'}</button>
         </div>
@@ -597,9 +604,39 @@
       </div>
       ${renderNotesPanel(st)}
     </div>
+    ${renderSceneScripts(st)}
     ${readBtn}
     ${readyBtn}
     ${hostNext}`;
+  }
+  function renderSceneScripts(st) {
+    if (!st.locationMode) return '';
+    if (!st.you.roleId) return '';
+    const scenes = st.location?.sceneScripts || [];
+    if (!scenes.length) {
+      return `<div class="section"><h3>调查场景剧本</h3><p class="muted small">成功调查地点后，这里会出现「该地点属于你角色」的场景剧本。记得读完自己的部分，再把能公开的细节带到讨论里。</p></div>`;
+    }
+    return `
+    <div class="section">
+      <div class="row between">
+        <div>
+          <h3 style="margin-bottom:4px">调查场景剧本（${scenes.length}）</h3>
+          <div class="muted small">每个地点每位角色看到的场景剧本不同；点击图片放大。可标记「已读」方便自己核对。</div>
+        </div>
+      </div>
+      ${scenes.map(sc => `
+        <details class="scene-script" style="margin-top:10px" ${sc.read ? '' : 'open'}>
+          <summary><b>${esc(sc.title)}</b> ${sc.read ? '<span class="chip ok">已读</span>' : '<span class="chip warn">未读</span>'}</summary>
+          <div class="docs-grid" style="margin-top:10px">
+            ${(sc.images || []).map((img, i) => `
+              <div class="doc-card">
+                <img src="${esc(img)}" alt="${esc(sc.title)} ${i + 1}" data-lightbox="${esc(img)}" />
+                <div class="t">${i + 1} / ${sc.images.length}</div>
+              </div>`).join('')}
+          </div>
+          ${sc.read ? '' : `<div class="row" style="margin-top:8px"><button class="btn small" data-action="mark-scene-read" data-location="${esc(sc.locationId)}">标记为已读</button></div>`}
+        </details>`).join('')}
+    </div>`;
   }
   function renderNotesPanel(st) {
     return `
@@ -802,6 +839,7 @@
 
   // ---- Clues tab ----
   function renderCluesTab(st) {
+    if (st.locationMode) return renderLocationCluesTab(st);
     const me = st.you;
     const safe = st.safe;
     const isPlaying = st.status === 'playing';
@@ -971,6 +1009,209 @@
       <h3>公共线索墙（${pubClues.length}/${allPubClues.length}）</h3>
       ${pubClueHtml}
     </div>`;
+  }
+
+  function renderLocationCluesTab(st) {
+    const me = st.you;
+    const loc = st.location || {};
+    const allPub = st.publicClues || [];
+    const flagged = new Set(st.myFlagged || []);
+    const q = (app.clueSearch || '').trim().toLowerCase();
+    const locName = (id) => (loc.solved || []).find(x => x.id === id)?.name || id || '调查线索';
+    const typeOf = (c) => c.type || (c.round === 'E' ? '环境' : c.round === 'I' ? '物品' : (c.round || '线索'));
+    const list = allPub.filter(c => {
+      if (q && !`${c.id} ${c.title || ''} ${locName(c.area)}`.toLowerCase().includes(q)) return false;
+      return true;
+    });
+    // group by location
+    const groups = {};
+    for (const c of list) {
+      const k = c.area || 'other';
+      (groups[k] = groups[k] || []).push(c);
+    }
+    const groupHtml = Object.keys(groups).map(k => {
+      const items = groups[k].slice().sort((a, b) => (a.number || 0) - (b.number || 0));
+      return `
+        <div class="section" style="background:var(--panel-2)">
+          <h3 style="margin-bottom:8px">${esc(locName(k))}（${items.length}）</h3>
+          <div class="clue-grid">
+            ${items.map(c => `
+              <div class="clue-card">
+                <img src="${esc(c.image)}" alt="${esc(c.title || c.id)}" data-lightbox="${esc(c.image)}" />
+                <div class="meta">
+                  <div class="row between" style="gap:4px">
+                    <div><span class="cid">${esc(c.type || c.round || '线索')}</span> ${esc(c.title || '')}</div>
+                    <button class="btn small ghost" data-action="toggle-flag" data-id="${esc(c.id)}" title="重点标记">${flagged.has(c.id) ? '★' : '☆'}</button>
+                  </div>
+                  <div class="muted">${esc(typeOf(c))}线索 · 来自「${esc(locName(c.area))}」</div>
+                </div>
+              </div>`).join('')}
+          </div>
+        </div>`;
+    }).join('');
+
+    return `
+    <div class="section">
+      <div class="row between">
+        <div>
+          <h3 style="margin-bottom:4px">线索墙 · ${esc(st.phase.name)}</h3>
+          <div class="muted small">地点推理模式中，调查成功的地点和线索会公开给所有玩家；环境线索离开场景后收回，但仍可在这里回看。物品线索由团队共同持有。</div>
+        </div>
+        <span class="chip accent">调查得分 ${loc.score || 0}</span>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <input id="clue-search" type="text" value="${esc(app.clueSearch)}" placeholder="搜索线索标题 / 来源地点…" style="flex:1;min-width:180px;background:var(--bg-soft);border:1px solid var(--line);border-radius:8px;padding:7px" />
+        <span class="muted small">显示 ${list.length}/${allPub.length}</span>
+      </div>
+      <p class="muted small" style="margin-top:8px">已调查地点：${loc.solvedCount || 0} / ${loc.totalLocations || 0}；本幕进度：${loc.phaseSolved || 0} / ${loc.phaseTotal || 0}。${loc.phaseComplete ? '<b class="ok-text">本幕关键调查已完成，可以进入下一阶段。</b>' : ''}</p>
+    </div>
+    ${allPub.length ? groupHtml : '<div class="section"><p class="muted">还没有公开线索。请到「调查」页提交你们要前往的地点。</p></div>'}`;
+  }
+
+  // ---- 地点推理调查 tab ----
+  function renderInvestigateTab(st) {
+    const me = st.you;
+    const loc = st.location || {};
+    const phase = st.phase;
+    const solved = loc.solved || [];
+    const isHost = me.isHost;
+    const playing = st.status === 'playing' && !phase.isVote && !phase.isReveal;
+    const pendingMine = loc.myPending || [];
+    const recent = loc.recentGuesses || [];
+    const statusText = (s) => s === 'correct' ? '<span class="chip ok">正确</span>' : s === 'wrong' ? '<span class="chip warn">失败 -1</span>' : '<span class="chip">待法官确认</span>';
+
+    let phaseBanner = '';
+    if (phase.locationMode && playing) {
+      phaseBanner = `
+        <div class="section">
+          <div class="row between">
+            <div>
+              <h3 style="margin-bottom:4px">${esc(phase.name)} · 地点推理</h3>
+              <div class="muted small">${esc(phase.instructions || '')}</div>
+            </div>
+            <span class="chip ${loc.phaseComplete ? 'ok' : 'accent'}">本幕 ${loc.phaseSolved}/${loc.phaseTotal}${loc.requireSolvedCount ? `（需至少 ${loc.requireSolvedCount} 个）` : (loc.requireLocationCount ? `（关键地点 ${loc.requireLocationCount} 个）` : '')}</span>
+          </div>
+          ${loc.phaseComplete ? '<div class="banner ok" style="margin-top:10px">本幕关键地点已完成调查，可与法官确认后进入下一阶段。</div>' : ''}
+          <div class="banner" style="margin-top:10px">规则：四名玩家统一行动，先在讨论区商量，再在这里提交你们要调查的地点（也可以直接输入地点名称）。推理正确 → 团队得分 +1，并解锁该地点所有角色的场景剧本与线索；没有线索支撑的无效地点，法官可判为失误并扣 1 分。调查对象不一定是地图上的地址，也可能是一个人、一件事或一个场所。</div>
+        </div>`;
+    } else if (playing) {
+      phaseBanner = `
+        <div class="section">
+          <h3>${esc(phase.name)}</h3>
+          <p class="muted small">当前是小剧场/读本阶段，请先到「剧本」或「小剧场」页完成本幕内容，再进入下一阶段。已完成调查的地点仍可在下方回看。</p>
+        </div>`;
+    }
+
+    const submitHtml = phase.locationMode && playing ? `
+      <div class="section">
+        <h3>提出下一个调查地点</h3>
+        ${!me.roleId ? '<p class="muted small">你是法官/旁观席，请在下方“法官确认”区直接解锁地点或裁定提议。</p>' : `
+        <div class="row">
+          <input id="location-input" type="text" maxlength="60" placeholder="例如：输入你们推理出的地点、人物或场所…" style="flex:1;min-width:200px;background:var(--bg-soft);border:1px solid var(--line);border-radius:10px;padding:10px 12px" />
+          <button class="btn primary" data-action="submit-location">提交调查地点</button>
+        </div>
+        <p class="muted small" style="margin-top:8px">请先在讨论区商量一致后再提交。提交后如能匹配已知地点且满足前置条件，会立即触发剧情与线索；否则会交给法官确认。${pendingMine.length ? ` 你有 ${pendingMine.length} 条待确认提议。` : ''}</p>
+        ${pendingMine.length ? `<div class="row" style="margin-top:6px">${pendingMine.map(g => `<span class="chip warn">待确认：${esc(g.text)}</span>`).join('')}</div>` : ''}
+        `}
+      </div>` : '';
+
+    const recentHtml = recent.length ? `
+      <div class="section">
+        <h3>调查提议记录</h3>
+        <div class="stack">
+          ${recent.slice().reverse().map(g => `
+            <div class="row between" style="padding:4px 0;border-bottom:1px solid var(--line)">
+              <span class="small">${esc(g.playerName || '玩家')}：<b>${esc(g.text)}</b></span>
+              ${statusText(g.status)}
+            </div>`).join('')}
+        </div>
+      </div>` : '';
+
+    const solvedHtml = `
+      <div class="section">
+        <h3>已调查地点（${solved.length}/${loc.totalLocations || 0}）</h3>
+        ${solved.length ? `<div class="areas-grid">
+          ${solved.slice().reverse().map(s => `
+            <div class="area-card">
+              <div>
+                <div class="area-name">${esc(s.name)}</div>
+                <div class="muted small">${esc(new Date(s.at).toTimeString().slice(0, 5))} 解锁 · ${s.clues.length} 条线索</div>
+                <div style="margin-top:6px">${s.clues.map(c => `<span class="chip" style="margin:2px">${esc(c.type || '线索')}：${esc(c.title || c.id)}</span>`).join('')}</div>
+                ${s.hasScripts ? '<div class="small ok-text" style="margin-top:6px">你的场景剧本已在「剧本」页解锁</div>' : ''}
+              </div>
+            </div>`).join('')}
+        </div>` : '<p class="muted small">还没有调查过任何地点。</p>'}
+      </div>`;
+
+    let hostHtml = '';
+    if (isHost) {
+      const all = loc.all || [];
+      const phaseIds = new Set(loc.phaseIds || []);
+      const unsolvedOptions = all.filter(x => !x.solved)
+        .map(x => `<option value="${esc(x.id)}">${phaseIds.has(x.id) ? '【本幕】' : ''}${esc(x.name)}${x.phaseId ? ' · ' + esc(x.phaseId) : ''}</option>`).join('');
+      const pending = loc.pending || [];
+      const unsolvedAll = all.filter(x => !x.solved);
+      hostHtml = `
+      <div class="section">
+        <h3>法官确认区（仅房主可见）</h3>
+        ${pending.length ? `
+          <div class="stack">
+            ${pending.map(g => `
+              <div class="row between" style="padding:8px;background:var(--panel-2);border-radius:8px">
+                <div><b>${esc(g.playerName)}</b> 提出前往「${esc(g.text)}」</div>
+                <div class="small-gap">
+                  <select id="guess-loc-${esc(g.id)}" style="background:var(--bg-soft);border:1px solid var(--line);border-radius:8px;padding:6px">
+                    <option value="">若要判对，请选择对应地点…</option>
+                    ${unsolvedAll.map(x => `<option value="${esc(x.id)}">${esc(x.name)}</option>`).join('')}
+                  </select>
+                  <button class="btn small primary" data-action="judge-guess-correct" data-guess="${esc(g.id)}">判为正确并解锁</button>
+                  <button class="btn small danger" data-action="judge-guess-wrong" data-guess="${esc(g.id)}">判为错误 -1</button>
+                </div>
+              </div>`).join('')}
+          </div>` : '<p class="muted small" style="margin-top:0">当前没有待确认的调查提议。</p>'}
+        <div class="row" style="margin-top:12px">
+          <select id="host-location-select" style="flex:2;min-width:220px;background:var(--bg-soft);border:1px solid var(--line);border-radius:10px;padding:9px">${unsolvedOptions || '<option value="">没有未调查地点</option>'}</select>
+          <button class="btn primary" data-action="host-solve-location">直接解锁该地点</button>
+        </div>
+        <div class="row" style="margin-top:12px">
+          <input id="score-delta" type="number" value="1" style="width:80px;background:var(--bg-soft);border:1px solid var(--line);border-radius:8px;padding:7px" />
+          <input id="score-reason" type="text" placeholder="调整原因（可选）" style="flex:1;min-width:160px;background:var(--bg-soft);border:1px solid var(--line);border-radius:8px;padding:7px" />
+          <button class="btn small" data-action="adjust-score">调整团队调查得分</button>
+        </div>
+        <div class="muted small" style="margin-top:8px">当前团队调查得分：<b>${loc.score || 0}</b>。判错请谨慎，只有明显无依据的瞎猜才建议扣分。</div>
+      </div>
+      <div class="section">
+        <h3>全部地点（法官视图）</h3>
+        <div class="table-wrap"><table><thead><tr><th>地点</th><th>阶段</th><th>场景剧本</th><th>线索</th><th>状态</th></tr></thead><tbody>
+          ${all.map(x => `<tr>
+            <td>${esc(x.name)}${x.requires?.length ? `<span class="muted small">（前置：${x.requires.map(id => esc(all.find(y => y.id === id)?.name || id)).join('、')}）</span>` : ''}</td>
+            <td>${esc(x.phaseId || '—')}</td>
+            <td>${x.hasScripts ? '有（四角色）' : '无'}</td>
+            <td>${(x.clueIds || []).length}</td>
+            <td>${x.solved ? '<span class="ok-text">已调查</span>' : '<span class="muted">未调查</span>'}</td>
+          </tr>`).join('')}
+        </tbody></table></div>
+      </div>`;
+    }
+
+    return `
+    ${phaseBanner}
+    <div class="section">
+      <div class="row between">
+        <div>
+          <h3 style="margin-bottom:4px">团队调查进度</h3>
+          <div class="muted small">团队共享同一调查得分，最终得分会影响结局。</div>
+        </div>
+        <div class="small-gap">
+          <span class="chip accent">得分 ${loc.score || 0}</span>
+          <span class="chip">已调查 ${loc.solvedCount || 0}/${loc.totalLocations || 0}</span>
+        </div>
+      </div>
+    </div>
+    ${submitHtml}
+    ${recentHtml}
+    ${solvedHtml}
+    ${hostHtml}`;
   }
 
   // ---- Chat render helpers ----
@@ -1523,9 +1764,18 @@
       </div>
     </div>
 
+    ${st.locationMode ? `<div class="section">
+      <div class="row between">
+        <div>
+          <h3 style="margin-bottom:4px">地点推理 · 法官控制</h3>
+          <div class="muted small">团队调查得分 <b>${st.location?.score || 0}</b>；已调查 ${st.location?.solvedCount || 0}/${st.location?.totalLocations || 0}；本幕 ${st.location?.phaseSolved || 0}/${st.location?.phaseTotal || 0}。${st.location?.pending?.length ? `<span class="warn-text">有 ${st.location.pending.length} 条待确认提议。</span>` : ''}</div>
+        </div>
+        <button class="btn small primary" data-action="switch-tab" data-tab="investigate">打开调查页管理</button>
+      </div>
+    </div>` : ''}
+
     <div class="section">
-      <h3>阶段计时器（所有玩家可见）</h3>
-      <div class="row">
+      <h3>阶段计时器（所有玩家可见）</h3>      <div class="row">
         <input id="timer-custom-min" type="number" min="1" max="300" placeholder="分钟" style="width:90px;background:var(--bg-soft);border:1px solid var(--line);border-radius:8px;padding:7px" />
         <button class="btn small" data-action="timer-set-custom">设置倒计时</button>
         <button class="btn small" data-action="timer-pause" ${!st.timer?.running ? 'disabled' : ''}>暂停</button>
@@ -1587,6 +1837,11 @@
       <p style="margin-top:4px">${esc(endingCfg?.text || '')}</p>
       ${endingCfg?.image ? `<img class="ending-img" src="${esc(endingCfg.image)}" alt="结局" data-lightbox="${esc(endingCfg.image)}" />` : ''}
     </div>
+    ${report ? `<div class="section">
+      <h3>团队调查得分：${report.teamScore != null ? report.teamScore : 0} / ${report.totalLocations || 0}</h3>
+      <p class="muted small" style="margin-top:0">地点推理模式下，四名玩家共享调查得分；正确调查地点 +1，无效猜测可能 -1。最终结局按团队得分判定。</p>
+      ${(report.locationSolved != null) ? `<div class="muted small">已成功调查地点：${report.locationSolved} / ${report.totalLocations || 0}</div>` : ''}
+    </div>` : ''}
     <div class="section">
       <h3>评分与个人任务判定</h3>
       <p class="muted small" style="margin-top:0">评分由 manifest 配置自动计算；个人任务可在下方勾选判定（本人或房主可修改）。</p>
@@ -1973,6 +2228,49 @@
       }
       case 'mark-read': {
         await doAction('markScriptRead', {});
+        return;
+      }
+      case 'mark-scene-read': {
+        await doAction('markSceneRead', { locationId: el.dataset.location });
+        return;
+      }
+      case 'submit-location': {
+        const input = document.getElementById('location-input');
+        const text = (input?.value || '').trim();
+        if (!text) return toast('请先输入要调查的地点', true);
+        const r = await doAction('submitLocation', { text });
+        if (r) {
+          if (r.pending) toast('没有直接匹配到已知地点，已提交法官确认');
+          else if (r.blocked) toast('目前线索还不足以确定该地点', true);
+          else if (r.location) toast(`调查成功：${r.location.name}（团队得分 +1）`);
+          if (input) input.value = '';
+        }
+        return;
+      }
+      case 'host-solve-location': {
+        const locId = document.getElementById('host-location-select')?.value;
+        if (!locId) return toast('请选择地点', true);
+        const r = await doAction('hostSolveLocation', { locationId: locId });
+        if (r) toast('已解锁该地点');
+        return;
+      }
+      case 'judge-guess-correct': {
+        const sel = document.getElementById('guess-loc-' + el.dataset.guess);
+        const locId = sel?.value || '';
+        if (!locId) return toast('请先在下拉框选择对应的调查地点', true);
+        await doAction('judgeGuess', { guessId: el.dataset.guess, correct: true, locationId: locId });
+        return;
+      }
+      case 'judge-guess-wrong': {
+        if (!confirm('判为无效调查？团队调查得分将 -1。')) return;
+        await doAction('judgeGuess', { guessId: el.dataset.guess, correct: false });
+        return;
+      }
+      case 'adjust-score': {
+        const delta = Number(document.getElementById('score-delta')?.value) || 0;
+        const reason = document.getElementById('score-reason')?.value || '';
+        if (!delta) return toast('请输入非 0 的分数', true);
+        await doAction('adjustDeductionScore', { delta, reason });
         return;
       }
       case 'host-seat-ai': {
