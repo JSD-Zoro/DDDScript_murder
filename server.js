@@ -289,10 +289,13 @@ function publicPackMeta(pack) {
         locationCount: (pack.locations || []).length,
         readingMode: !!(pack.readingMode || (pack.materials && pack.materials.length)),
         requireDocsRead: !!pack.requireDocsRead,
+        huntMode: !!pack.huntMode,
+        clueCount: (pack.clues || []).length,
         roles: pack.roles.map(r => ({ id: r.id, name: r.name, cover: r.cover, ttsVoice: r.ttsVoice || null })),
         phases: pack.phases.map((p, i) => ({
             index: i, id: p.id, name: p.name, shortName: p.shortName,
-            isVote: !!p.isVote, isReveal: !!p.isReveal, privateChat: !!p.privateChat,
+            isVote: !!p.isVote, isReveal: !!p.isReveal, isHunt: !!p.isHunt,
+            privateChat: !!p.privateChat,
             allowSafe: !!p.allowSafe, allowedRounds: p.allowedRounds || [],
             openAreas: p.openAreas || [],
             locationMode: !!p.locationMode,
@@ -481,6 +484,7 @@ function createRoomState(code, packId, hostName, opts = {}) {
         scoreLog: [],
         locationGuesses: [],
         locationHistory: [],    // solved location order
+        hunt: { dealt: false, open: false, picks: {}, result: null, dealtAt: null },
         notes: {},
         timer: null,
         board: { timeline: [], relations: [], notes: [] },
@@ -596,8 +600,112 @@ function ensureAiMeta(state) {
 // ---------------------------------------------------------------------------
 // Phase transition & game logic
 // ---------------------------------------------------------------------------
-function applyPhase(room, newIndex, reason) {
+// ---- 最终猎杀模式（huntMode）----
+function huntConfig(room) {
     const pack = packs.get(room.pack_id);
+    return pack.hunt || {};
+}
+
+// 进入指定幕时给每位玩家随机发放线索卡，剩余直接公开
+function dealHuntClues(room) {
+    const pack = packs.get(room.pack_id);
+    const state = room.state;
+    const cfg = huntConfig(room);
+    const count = Math.max(0, Number(cfg.cardCount) || 6);
+    const rolePlayers = state.players.filter(p => p.roleId);
+    if (!rolePlayers.length) return;
+    if (!state.hunt) state.hunt = { dealt: false, open: false, picks: {}, result: null, dealtAt: null };
+    const pool = pack.clues.filter(c => !state.clueOwners[c.id]).map(c => c.id);
+    for (let i = pool.length - 1; i > 0; i--) {
+        const j = crypto.randomInt(i + 1);
+        [pool[i], pool[j]] = [pool[j], pool[i]];
+    }
+    let idx = 0;
+    for (const p of rolePlayers) {
+        for (let k = 0; k < count && idx < pool.length; k++, idx++) {
+            assignClue(room, pool[idx], p.id, 'system');
+        }
+    }
+    const publicCount = pool.length - idx;
+    for (; idx < pool.length; idx++) assignClue(room, pool[idx], 'public', 'system');
+    state.hunt.dealt = true;
+    state.hunt.dealtAt = now();
+    systemMessage(room, `【最终猎杀】线索卡已发放：每位玩家随机获得 ${count} 张，剩余 ${publicCount} 张已直接公开。本阶段线索卡可以自由传阅与公开。`, 'dm');
+    logEvent(room.code, 'hunt_deal', 'system', { count, players: rolePlayers.length, total: pool.length, publicCount });
+}
+
+// 结算最终猎杀：同时指认目标 -> 目标死亡 -> 按角色条件给出结局
+function resolveHunt(room) {
+    const pack = packs.get(room.pack_id);
+    const state = room.state;
+    const cfg = huntConfig(room);
+    const picks = state.hunt?.picks || {};
+    const deaths = Array.from(new Set(Object.values(picks).filter(rid => pack._roles.has(rid))));
+    const deadSet = new Set(deaths);
+    const alive = rid => !deadSet.has(rid);
+    const endings = {}, success = {};
+    for (const r of pack.roles) {
+        const rc = cfg.roles?.[r.id] || {};
+        const conds = Array.isArray(rc.successIf) ? rc.successIf : [];
+        const ok = conds.length ? conds.every(c => {
+            if (c === 'selfAlive') return alive(r.id);
+            if (c === 'targetDead') return !!rc.targetRoleId && deadSet.has(rc.targetRoleId);
+            if (c === 'othersDead') return pack.roles.every(o => o.id === r.id || deadSet.has(o.id));
+            if (c === 'allDead') return pack.roles.every(o => deadSet.has(o.id));
+            return false;
+        }) : false;
+        success[r.id] = ok;
+        endings[r.id] = ok ? (rc.successEnding || r.endingSuccess || null) : (rc.failEnding || r.endingFail || null);
+    }
+    state.hunt.result = { deaths, picks: { ...picks }, endings, success, at: now() };
+    state.hunt.open = false;
+    state.status = 'finished';
+    state.finishedAt = state.finishedAt || now();
+    state.phaseIndex = pack.phases.length - 1;
+    state.phaseStartedAt = now();
+    const names = deaths.map(id => pack._roles.get(id)?.name || id);
+    systemMessage(room, `【最终猎杀】结算完成。被猎杀身亡：${names.length ? names.join('、') : '无'}。游戏结束，请查看各自的结局。`, 'dm');
+    logEvent(room.code, 'hunt_resolve', 'system', state.hunt.result);
+    saveRoom(room);
+    broadcast(room.code);
+}
+
+function checkHuntComplete(roomCode) {
+    const room = getRoom(roomCode);
+    if (!room || room.state.status !== 'playing') return;
+    const phase = getPhase(room);
+    if (!phase.isHunt) return;
+    const voters = room.state.players.filter(p => p.roleId);
+    if (voters.some(p => !room.state.hunt.picks?.[p.id])) return;
+    resolveHunt(room);
+}
+
+function scheduleHuntAi(roomCode) {
+    const room = getRoom(roomCode);
+    if (!room || room.state.status !== 'playing') return;
+    const phase = getPhase(room);
+    if (!phase.isHunt) return;
+    const pack = packs.get(room.pack_id);
+    for (const p of room.state.players.filter(x => x.isAI && x.roleId)) {
+        if (room.state.hunt.picks?.[p.id]) continue;
+        setRoomTimer(roomCode, `ai-hunt-${p.id}`, () => {
+            const r = getRoom(roomCode);
+            if (!r || r.state.status !== 'playing') return;
+            if (!getPhase(r).isHunt) return;
+            if (r.state.hunt.picks[p.id]) return;
+            const others = pack.roles.filter(x => x.id !== p.roleId);
+            if (!others.length) return;
+            const target = others[crypto.randomInt(others.length)];
+            r.state.hunt.picks[p.id] = target.id;
+            logEvent(r.code, 'hunt_pick', p.id, { target: target.id, ai: true });
+            saveRoom(r);
+            broadcast(r.code);
+            checkHuntComplete(r.code);
+        }, aiDelay(4000 + Math.floor(Math.random() * 3000)));
+    }
+}
+
+function applyPhase(room, newIndex, reason) {    const pack = packs.get(room.pack_id);
     const phase = pack.phases[newIndex];
     if (!phase) return;
     const state = room.state;
@@ -646,7 +754,20 @@ function applyPhase(room, newIndex, reason) {
     if (phase.isVote) {
         state.finalVote = { open: true, votes: {}, startedAt: now() };
     }
-    if (phase.isReveal) {
+    if (pack.huntMode) {
+        if (!state.hunt) state.hunt = { dealt: false, open: false, picks: {}, result: null, dealtAt: null };
+        const dealPhaseId = pack.hunt?.dealPhaseId;
+        if (dealPhaseId && phase.id === dealPhaseId && !state.hunt.dealt) {
+            dealHuntClues(room);
+        }
+        if (phase.isHunt) {
+            state.hunt.open = true;
+            state.hunt.picks = state.hunt.picks || {};
+            setTimeout(() => { try { scheduleHuntAi(room.code); } catch { /* ignore */ } }, 300);
+        } else {
+            state.hunt.open = false;
+        }
+    }    if (phase.isReveal) {
         state.status = 'finished';
         if (!state.finishedAt) state.finishedAt = now();
     }
@@ -661,6 +782,7 @@ function applyPhase(room, newIndex, reason) {
         parts.push(`本幕为地点推理调查：四名玩家统一行动，在「调查」页提出下一个调查地点；推理正确得分并解锁场景剧本与线索。本幕需完成 ${need}。`);
     }
     if (phase.isVote) parts.push('请在“投票”页提交你的最终指认。');
+    if (phase.isHunt) parts.push('请在「猎杀」页同时提交你的猎杀目标；全员提交后立即结算。');
     systemMessage(room, parts.join(' '), 'dm');
     logEvent(room.code, 'phase', reason || 'system', { phase: phase.id, index: newIndex });
     saveRoom(room);
@@ -1557,7 +1679,7 @@ function sanitizeState(room, viewer, token) {
         const taskPhase = ['act1', 'act2', 'act3'].includes(phase.id) ? phase.id : null;
         script = {
             roleId: role.id, name: role.name, cover: role.cover,
-            pages, endingImage: isFinished ? role.endingImage : null,
+            pages, endingImage: isFinished ? (state.hunt?.result?.endings?.[role.id] || role.endingImage) : null,
             tasks: taskPhase ? (tasksByPhase[taskPhase] || []) : [],
         };
     }
@@ -1829,6 +1951,31 @@ function sanitizeState(room, viewer, token) {
         }
     }
 
+    // ---- 最终猎杀视图 ----
+    let huntView = null;
+    if (pack.huntMode) {
+        const h = state.hunt || {};
+        const result = h.result || null;
+        huntView = {
+            enabled: true,
+            dealt: !!h.dealt,
+            open: !!h.open && !result,
+            myPick: h.picks?.[viewer.id] || null,
+            pickedCount: Object.keys(h.picks || {}).length,
+            totalVoters: state.players.filter(p => p.roleId).length,
+            cardCount: Object.keys(state.clueOwners).filter(cid => state.clueOwners[cid].owner === viewer.id).length,
+            targets: pack.roles.filter(r => r.id !== viewer.roleId).map(r => ({ id: r.id, name: r.name })),
+            result: result ? {
+                deaths: result.deaths,
+                deathNames: result.deaths.map(id => pack._roles.get(id)?.name || id),
+                myEnding: result.endings?.[viewer.roleId] || null,
+                mySuccess: !!result.success?.[viewer.roleId],
+                picks: isHost ? result.picks : undefined,
+                allEndings: isHost ? pack.roles.map(r => ({ roleId: r.id, name: r.name, ending: result.endings?.[r.id] || null, success: !!result.success?.[r.id] })) : undefined,
+            } : null,
+        };
+    }
+
     const out = {
         code: room.code,
         pack: publicPackMeta(pack),
@@ -1840,7 +1987,7 @@ function sanitizeState(room, viewer, token) {
         phase: {
             index: state.phaseIndex, id: phase.id, name: phase.name, shortName: phase.shortName,
             instructions: phase.instructions || '',
-            isVote: !!phase.isVote, isReveal: !!phase.isReveal,
+            isVote: !!phase.isVote, isReveal: !!phase.isReveal, isHunt: !!phase.isHunt,
             privateChat: !!phase.privateChat, allowSafe: !!phase.allowSafe,
             locationMode: !!phase.locationMode,
             allowedRounds: phase.allowedRounds || [], openAreas: phase.openAreas || [],
@@ -1857,6 +2004,7 @@ function sanitizeState(room, viewer, token) {
         players,
         locationMode: !!pack.locationMode,
         location: locationView,
+        hunt: huntView,
         script,
         myNote: (state.notes && state.notes[viewer.id]) || '',
         myFlagged,
@@ -2199,6 +2347,7 @@ function handleAction(room, player, body) {
             state.scoreLog = [];
             state.locationGuesses = [];
             state.locationHistory = [];
+            state.hunt = { dealt: false, open: false, picks: {}, result: null, dealtAt: null };
             state.notes = {};
             state.timer = null;
             state.board = { timeline: [], relations: [], notes: [] };
@@ -2550,6 +2699,23 @@ function handleAction(room, player, body) {
             addMessage(room, { senderId: 'system', senderName: 'DM', kind: 'system', text: `【投票】${player.name} 已完成最终投票。` });
             saveRoom(room);
             checkFinalVoteComplete(room.code);
+            return { ok: true };
+        }
+        case 'submitHunt': {
+            if (!pack.huntMode) throw new Error('本剧本没有最终猎杀环节');
+            if (state.status !== 'playing' || !phase.isHunt) throw new Error('当前不是最终猎杀阶段');
+            if (!player.roleId) throw new Error('主持人旁观席不能参与猎杀');
+            if (!state.hunt) state.hunt = { dealt: false, open: true, picks: {}, result: null, dealtAt: null };
+            if (state.hunt.result) throw new Error('猎杀已经结算');
+            if (state.hunt.picks[player.id]) throw new Error('你已经提交过猎杀目标');
+            const target = String(body.targetRoleId || '');
+            if (!pack._roles.has(target)) throw new Error('无效的猎杀目标');
+            if (target === player.roleId) throw new Error('不能猎杀自己');
+            state.hunt.picks[player.id] = target;
+            logEvent(room.code, 'hunt_pick', player.id, { target });
+            addMessage(room, { senderId: 'system', senderName: 'DM', kind: 'system', text: `【最终猎杀】${player.name} 已提交猎杀目标，等待其他玩家…` });
+            saveRoom(room);
+            checkHuntComplete(room.code);
             return { ok: true };
         }
         case 'saveNote': {

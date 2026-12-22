@@ -429,6 +429,7 @@
       { id: 'private', label: '私聊' },
       { id: 'voice', label: app.voice.joined ? '语音 ●' : '语音' },
       { id: 'vote', label: '投票', hidden: !(phase.isVote || (isFinished && st.vote?.result)) },
+      { id: 'hunt', label: '猎杀', hidden: !(st.hunt && (st.hunt.open || st.hunt.result || (st.hunt.dealt && phase.isHunt))) },
       { id: 'host', label: '主持台', hidden: !me.isHost },
       { id: 'reveal', label: '复盘', hidden: !isFinished },
     ].filter(t => !t.hidden);
@@ -474,6 +475,7 @@
       case 'board': return renderBoardTab(st);
       case 'voice': return renderVoiceTab(st);
       case 'vote': return renderVoteTab(st);
+      case 'hunt': return renderHuntTab(st);
       case 'host': return renderHostTab(st);
       case 'reveal': return renderRevealTab(st);
       default: return '';
@@ -1692,6 +1694,84 @@
     return `<div class="section"><h3>最终投票</h3>${content}</div>`;
   }
 
+  // ---- Hunt tab ----
+  function renderHuntTab(st) {
+    const me = st.you;
+    const h = st.hunt;
+    if (!h) return `<div class="section">本剧本没有最终猎杀环节。</div>`;
+    const phase = st.phase;
+    const result = h.result;
+
+    const others = (st.players || []).filter(p => p.roleId && !p.isAI);
+    const myCards = (st.myClues || []).map(c => `
+      <div class="clue-card">
+        <div class="clue-head"><b>${esc(c.title || c.id)}</b><span class="chip small">${esc(c.id)}</span></div>
+        <a href="${esc(c.image)}" target="_blank" rel="noopener"><img src="${esc(c.image)}" alt="${esc(c.title || c.id)}" style="width:100%;border-radius:8px" /></a>
+        <div class="actions">
+          <button class="btn small" data-action="share-clue" data-clue="${esc(c.id)}">公开传阅</button>
+          ${others.filter(p => p.id !== me.id).length ? `<select id="transfer-${esc(c.id)}">${others.filter(p => p.id !== me.id).map(p => `<option value="${esc(p.id)}">${esc(p.name)}（${esc(p.roleName || '')}）</option>`).join('')}</select><button class="btn small" data-action="transfer-clue" data-clue="${esc(c.id)}">转交</button>` : ''}
+        </div>
+      </div>`).join('');
+    const publicCards = (st.publicClues || []).map(c => `
+      <div class="clue-card">
+        <div class="clue-head"><b>${esc(c.title || c.id)}</b><span class="chip small">公开</span></div>
+        <a href="${esc(c.image)}" target="_blank" rel="noopener"><img src="${esc(c.image)}" alt="${esc(c.title || c.id)}" style="width:100%;border-radius:8px" /></a>
+      </div>`).join('');
+
+    let resultHtml = '';
+    if (result) {
+      resultHtml = `
+        <div class="section">
+          <h3>猎杀结算</h3>
+          <p>${result.deaths.length ? `被猎杀身亡：<b class="danger-text">${result.deathNames.map(esc).join('、')}</b>` : '没有人被猎杀。'}</p>
+          ${result.myEnding ? `
+            <h3>你的结局 · ${result.mySuccess ? '达成猎杀条件' : '未达成猎杀条件'}</h3>
+            <a href="${esc(result.myEnding)}" target="_blank" rel="noopener"><img src="${esc(result.myEnding)}" alt="我的结局" style="max-width:100%;border-radius:8px" /></a>` : ''}
+          ${me.isHost && result.allEndings ? `
+            <h3>全员结局（主持视图）</h3>
+            <div class="role-cards">${result.allEndings.map(e => `
+              <div class="role-card"><div class="body"><div class="name">${esc(e.name)} · ${e.success ? '成功' : '失败'}</div>
+              ${e.ending ? `<a href="${esc(e.ending)}" target="_blank" rel="noopener"><img src="${esc(e.ending)}" alt="${esc(e.name)} 结局" style="width:100%;border-radius:8px" /></a>` : ''}
+              </div></div>`).join('')}</div>` : ''}
+        </div>`;
+    }
+
+    let pickHtml = '';
+    if (!result) {
+      if (!h.dealt) {
+        pickHtml = `<div class="banner info">线索卡尚未发放。进入第三幕后会自动给每位玩家随机发放 ${h.cardCount ? '' : ''}6 张【最终猎杀】线索卡。</div>`;
+      } else if (phase.isHunt) {
+        pickHtml = h.myPick
+          ? `<div class="banner ok">你已提交猎杀目标，等待其他玩家…（${h.pickedCount}/${h.totalVoters}）</div>`
+          : `<div class="section"><h3>提交你的猎杀目标</h3>
+             <p class="muted small">所有人同时提交，无法看到他人的选择。提交后不可更改。</p>
+             <div class="role-cards">${(h.targets || []).map(t => `
+               <div class="role-card"><div class="body"><div class="name">${esc(t.name)}</div>
+               <div class="actions"><button class="btn danger small" data-action="hunt-target" data-target="${esc(t.id)}">猎杀 ${esc(t.name)}</button></div>
+               </div></div>`).join('')}</div>
+             <p class="muted small" style="margin-top:8px">已提交：${h.pickedCount}/${h.totalVoters}</p></div>`;
+      } else {
+        pickHtml = `<div class="banner info">线索卡已发放，可自由传阅讨论。完成个人任务并确认身份后，由房主推进到「最终猎杀」阶段。</div>`;
+      }
+    }
+
+    return `
+      <div class="section">
+        <h3>最终猎杀</h3>
+        <p class="muted small">猎杀规则：每个人拥有一次猎杀的机会，所有人同时指出自己猎杀的目标，被猎杀的目标死亡，游戏进入结局。</p>
+        ${resultHtml}
+        ${pickHtml}
+      </div>
+      <div class="section">
+        <h3>我的线索卡（${(st.myClues || []).length}）</h3>
+        <div class="clue-grid">${myCards || '<p class="muted">暂无</p>'}</div>
+      </div>
+      <div class="section">
+        <h3>已公开线索卡（${(st.publicClues || []).length}）</h3>
+        <div class="clue-grid">${publicCards || '<p class="muted">暂无</p>'}</div>
+      </div>`;
+  }
+
   // ---- Host console ----
   function renderHostTab(st) {
     const me = st.you;
@@ -2374,6 +2454,11 @@
       }
       case 'share-clue': {
         await doAction('shareClue', { clueId: el.dataset.clue });
+        return;
+      }
+      case 'hunt-target': {
+        if (!confirm('确定猎杀该目标？提交后不可更改。')) return;
+        await doAction('submitHunt', { targetRoleId: el.dataset.target });
         return;
       }
       case 'transfer-clue': {

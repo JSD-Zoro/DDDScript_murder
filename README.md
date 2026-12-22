@@ -99,6 +99,7 @@ packs/<packId>/
 - `endings[]`: 多结局配置，`{id,title,text,image?,condition}`；`condition` 支持 `accusedEquals/accusedNotEquals/accusedIn/voteTie/noVote`
 - `ai`: `opening/dmVoice/murdererRoleId/roleProfiles`
 - 地点推理模式扩展：`mode: "pve"`、`locationMode: true`、`locations[]`（`id/name/phaseId/scene/aliases/clueIds/requires/scripts{roleId:[urls]}`）、`phases[].locationIds/requireSolvedCount/requireLocationIds`、`clues[].type`（物品/环境）。
+- 最终猎杀模式扩展：`huntMode: true`、`hunt: {dealPhaseId, cardCount, roles}`；进入 `dealPhaseId` 指定幕时给每位角色随机发放 `cardCount` 张线索卡（其余公开），`phases[]` 中标记 `isHunt: true` 的阶段由玩家同时秘密提交猎杀目标，全员提交后结算死亡与个人结局。`hunt.roles[roleId]` 支持 `targetRoleId`、`successIf`（`selfAlive` / `targetDead` / `othersDead` / `allDead`）、`successEnding`、`failEnding`。搭配 `isReveal` 阶段展示真相与结局。
 
 ## 说明与限制
 
